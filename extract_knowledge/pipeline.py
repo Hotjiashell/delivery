@@ -551,7 +551,7 @@ def run(args, llm):
                "llm": model.identity}
     save(out / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    prompt = build_prompt(out, DEFAULT_TEMPLATE)
+    prompt = build_prompt(out, DEFAULT_TEMPLATE, k=10)
     print(f"知识条目：{final_dir / 'knowledge.txt'}")
     print(f"评估提示词：{prompt}")
     return 1 if summary["partial"] else 0

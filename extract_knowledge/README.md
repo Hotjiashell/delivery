@@ -43,7 +43,7 @@ python query_rewrite/collect_badcases.py \
 
 ## 输出与提示词
 
-输出目录下的 `final/knowledge.json` 和 `final/knowledge.txt` 保存新知识，`final/final_prompt.txt` 结合本轮已有知识和全部产出的新知识。已有知识快照、运行摘要和各阶段检查点位于输出目录。生成的提示词可传给 Query 改写的 `--method custom-multi --prompt-file`。
+输出目录下的 `final/knowledge.json` 和 `final/knowledge.txt` 保存新知识，`final/final_prompt.txt` 结合本轮已有知识和本轮产出的前 10 条新知识。已有知识快照、运行摘要和各阶段检查点位于输出目录。生成的提示词可传给 Query 改写的 `--method custom-multi --prompt-file`。
 
 单独重建提示词时，传入输出目录、含 `{knowledge}` 的模板和新知识条数。条数为 0 时只填入已有知识。
 
