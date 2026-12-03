@@ -2,9 +2,9 @@
 import math
 import random
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-import sys
+
+from workflow import run_batch
 
 
 def vectors_valid(vectors, count):
@@ -17,14 +17,20 @@ def vectors_valid(vectors, count):
         if dimension is not None and len(vector) != dimension:
             raise ValueError('embedding 向量维度不一致')
         dimension = len(vector)
-        if not math.isfinite(math.hypot(*vector)) or math.hypot(*vector) == 0:
+        norm = math.hypot(*vector)
+        if not math.isfinite(norm) or norm == 0:
             raise ValueError('embedding 向量不能为零')
     return vectors
 
 
+def unit_vector(vector):
+    norm = math.hypot(*vector)
+    return [value / norm for value in vector]
+
+
 def semantic_groups(clusters, vectors, threshold):
     vectors_valid(vectors, len(clusters))
-    normalized = [[x / math.hypot(*v) for x in v] for v in vectors]
+    normalized = [unit_vector(vector) for vector in vectors]
     parent = list(range(len(clusters)))
     def find(i):
         while parent[i] != i:
@@ -59,7 +65,7 @@ def embed_texts(words, args, save, read_json, digest, namespace='embedding'):
             try:
                 cached = read_json(path)
                 if cached['status'] == 'success':
-                    return vectors_valid(cached['vectors'],len(words)), None
+                    return vectors_valid(cached['vectors'], len(words)), None, True
             except (ValueError, OSError, KeyError, TypeError):
                 pass
         trace = {'input': words, 'configuration': public, 'status':'failed', 'attempts':[]}
@@ -72,26 +78,25 @@ def embed_texts(words, args, save, read_json, digest, namespace='embedding'):
                 vectors = vectors_valid([item.embedding for item in indexed],len(words))
                 trace.update(status='success',vectors=vectors)
                 trace['attempts'].append({'status':'success'})
-                save(path,trace)
-                return vectors,None
             except Exception as exc:
                 trace['attempts'].append({'error_type':type(exc).__name__})
                 save(path,trace)
                 if attempt < config['retries']:
                     time.sleep(min(20,2**attempt)+random.random())
-        return None,trace
+            else:
+                save(path, trace)
+                return vectors, None, False
+        return None, trace, False
     batches = [words[i:i+config['batch_size']] for i in range(0,len(words),config['batch_size'])]
     results, failures = {}, []
-    with ThreadPoolExecutor(max_workers=config['concurrency']) as pool:
-        futures = {pool.submit(batch,w):i for i,w in enumerate(batches)}
-        for done,future in enumerate(as_completed(futures),1):
-            i = futures[future]
-            values,error = future.result()
-            if error:
-                failures.append(error)
-            else:
-                results.update(zip(batches[i],values))
-            print(f'\r[{namespace}] {done}/{len(batches)} failed={len(failures)}',end='\n' if done==len(batches) else '',file=sys.stderr,flush=True)
+    outcomes = run_batch(batches, batch, config["concurrency"], stage=namespace,
+                         succeeded=lambda result: result[1] is None,
+                         cached=lambda result: result[2])
+    for words, (values, error, _) in zip(batches, outcomes):
+        if error is None:
+            results.update(zip(words, values))
+        else:
+            failures.append(error)
     return results, failures
 
 
@@ -101,11 +106,11 @@ def precluster(clusters, args, save, read_json, digest):
     public = {k:v for k,v in args.embedding.items() if k != 'api_key'}
     words = [c.get('concept', c['keyword']) for c in clusters]
     results, failures = embed_texts(words, args, save, read_json, digest)
-    save(args.output_dir/'04_embeddings.json',{'configuration':public,'vectors':results,'failed_batches':failures})
+    save(Path(args.output_dir)/'04_embeddings.json',{'configuration':public,'vectors':results,'failed_batches':failures})
     usable = [c for c in clusters if c.get('concept', c['keyword']) in results]
     try:
         groups,edges = semantic_groups(usable,[results[c.get('concept', c['keyword'])] for c in usable],args.precluster_similarity_threshold)
     except ValueError as exc:
-        save(args.output_dir/'embedding_error.json',{'error':str(exc)})
+        save(Path(args.output_dir)/'embedding_error.json',{'error':str(exc)})
         return [],[],len(failures)+1
     return groups,edges,len(failures)

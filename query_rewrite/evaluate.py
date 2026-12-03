@@ -18,36 +18,27 @@ import math
 import os
 import re
 import sys
-import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
-if __package__:
-    from .gen_query import (
-        CUSTOM_METHOD,
-        SUPPORTED_QUERY_METHODS,
-        LLMConfig,
-        MultiQueryGenerator,
-        QueryGenerator,
-        create_query_generator,
-        normalize_query_method,
-    )
-    from .search import DEFAULT_RETRIEVAL_URL, RetrievalRequestError, test_retrieval
-else:
-    from gen_query import (
-        CUSTOM_METHOD,
-        SUPPORTED_QUERY_METHODS,
-        LLMConfig,
-        MultiQueryGenerator,
-        QueryGenerator,
-        create_query_generator,
-        normalize_query_method,
-    )
-    from search import DEFAULT_RETRIEVAL_URL, RetrievalRequestError, test_retrieval
+# Support both direct CLI execution and package imports.
+if __name__ == "__main__" and __spec__ is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from query_rewrite.gen_query import (
+    CUSTOM_METHOD,
+    SUPPORTED_QUERY_METHODS,
+    LLMConfig,
+    MultiQueryGenerator,
+    QueryGenerator,
+    create_query_generator,
+    normalize_query_method,
+)
+from query_rewrite.search import DEFAULT_RETRIEVAL_URL, RetrievalRequestError, test_retrieval
+from workflow import read_json as _load_json, run_batch, save_json
 
 
 METRIC_CUTOFFS = (1, 3, 5, 10)
@@ -132,39 +123,6 @@ class SearchRetriever:
 
     def retrieve(self, query: str) -> Mapping[str, Any]:
         return test_retrieval(query, url=self._url, timeout=self._timeout)
-
-
-def _print_progress(
-    stage: str,
-    completed: int,
-    total: int,
-    successful: int,
-    failed: int,
-) -> None:
-    """Render one in-place progress update without adding a dependency on tqdm."""
-
-    percentage = 100.0 if total == 0 else completed / total * 100
-    print(
-        f"\r[{stage}] {completed}/{total} ({percentage:5.1f}%) "
-        f"success={successful} failed={failed}",
-        end="",
-        file=sys.stderr,
-        flush=True,
-    )
-    if completed >= total:
-        print(file=sys.stderr)
-
-
-def _load_json(path: str | Path, description: str) -> Any:
-    source_path = Path(path)
-    try:
-        return json.loads(source_path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"{description} does not exist: {source_path}") from exc
-    except OSError as exc:
-        raise ValueError(f"could not read {description}: {source_path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{description} is not valid JSON: {source_path}: {exc}") from exc
 
 
 def _normalise_optional_string(value: Any) -> str | None:
@@ -273,36 +231,10 @@ class QueryGenerationRunner:
         *,
         progress: bool = False,
     ) -> list[GeneratedQueryRecord]:
-        if concurrency < 1:
-            raise ValueError("concurrency must be at least 1")
-        total = len(samples)
-        completed = 0
-        successful = 0
-        failed = 0
-        if concurrency == 1:
-            records: list[GeneratedQueryRecord] = []
-            for sample in samples:
-                record = self.generate_sample(sample)
-                records.append(record)
-                completed += 1
-                successful += record.status == "success"
-                failed += record.status != "success"
-                if progress:
-                    _print_progress("generate", completed, total, successful, failed)
-            return records
-
-        records: list[GeneratedQueryRecord] = []
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            futures = [executor.submit(self.generate_sample, sample) for sample in samples]
-            for future in as_completed(futures):
-                record = future.result()
-                records.append(record)
-                completed += 1
-                successful += record.status == "success"
-                failed += record.status != "success"
-                if progress:
-                    _print_progress("generate", completed, total, successful, failed)
-        return sorted(records, key=lambda record: record.sample_index)
+        records = run_batch(samples, self.generate_sample, concurrency,
+                            stage="generate" if progress else None,
+                            succeeded=lambda record: record.status == "success")
+        return sorted(records, key=lambda record: record.sample_index) if concurrency > 1 else records
 
 
 def calculate_stage_summary(records: Sequence[GeneratedQueryRecord]) -> dict[str, int]:
@@ -518,30 +450,15 @@ class RetrievalEvaluator:
     def _retrieve_many(self, queries: Sequence[str]) -> tuple[list[list[RetrievedCase]], list[str]]:
         """Retrieve every query for one sample, tolerating partial failure."""
 
-        if not self._parallel_queries:
-            traces: list[list[RetrievedCase]] = []
-            errors: list[str] = []
-            for query in queries:
-                try:
-                    traces.append(extract_retrieval_trace(self._retriever.retrieve(query)))
-                except Exception as exc:
-                    errors.append(f"{query!r}: {type(exc).__name__}: {exc}")
-            return traces, errors
+        def retrieve(query):
+            try:
+                return extract_retrieval_trace(self._retriever.retrieve(query)), None
+            except Exception as exc:
+                return None, f"{query!r}: {type(exc).__name__}: {exc}"
 
-        results: list[list[RetrievedCase] | None] = [None] * len(queries)
-        errors: list[str] = []
-        with ThreadPoolExecutor(max_workers=len(queries)) as executor:
-            future_to_index = {
-                executor.submit(self._retriever.retrieve, query): index for index, query in enumerate(queries)
-            }
-            for future in as_completed(future_to_index):
-                index = future_to_index[future]
-                try:
-                    results[index] = extract_retrieval_trace(future.result())
-                except Exception as exc:
-                    errors.append(f"{queries[index]!r}: {type(exc).__name__}: {exc}")
-        traces = [trace for trace in results if trace is not None]
-        return traces, errors
+        results = run_batch(queries, retrieve, len(queries) if self._parallel_queries and queries else 1)
+        return ([trace for trace, _ in results if trace is not None],
+                [error for _, error in results if error is not None])
 
     def evaluate_query(self, query_record: GeneratedQueryRecord) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -631,36 +548,10 @@ class RetrievalEvaluator:
         *,
         progress: bool = False,
     ) -> list[dict[str, Any]]:
-        if concurrency < 1:
-            raise ValueError("concurrency must be at least 1")
-        total = len(query_records)
-        completed = 0
-        successful = 0
-        failed = 0
-        if concurrency == 1:
-            records: list[dict[str, Any]] = []
-            for query_record in query_records:
-                record = self.evaluate_query(query_record)
-                records.append(record)
-                completed += 1
-                successful += record.get("status") == "success"
-                failed += record.get("status") != "success"
-                if progress:
-                    _print_progress("retrieve", completed, total, successful, failed)
-            return records
-
-        records: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            futures = [executor.submit(self.evaluate_query, record) for record in query_records]
-            for future in as_completed(futures):
-                record = future.result()
-                records.append(record)
-                completed += 1
-                successful += record.get("status") == "success"
-                failed += record.get("status") != "success"
-                if progress:
-                    _print_progress("retrieve", completed, total, successful, failed)
-        return sorted(records, key=lambda record: int(record["sample_index"]))
+        records = run_batch(query_records, self.evaluate_query, concurrency,
+                            stage="retrieve" if progress else None,
+                            succeeded=lambda record: record["status"] == "success")
+        return sorted(records, key=lambda record: int(record["sample_index"])) if concurrency > 1 else records
 
 
 class Evaluator:
@@ -852,19 +743,7 @@ def write_json_atomically(payload: Mapping[str, Any], output_path: str | Path) -
 
     target = Path(output_path)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary_file:
-            json.dump(payload, temporary_file, ensure_ascii=False, indent=2)
-            temporary_file.write("\n")
-            temporary_path = Path(temporary_file.name)
-        temporary_path.replace(target)
+        save_json(target, payload)
     except OSError as exc:
         raise RuntimeError(f"could not write result file: {target}: {exc}") from exc
 
@@ -905,7 +784,7 @@ def _integer_setting(name: str, value: Any) -> int:
 
 
 def _positive_number_setting(name: str, value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"configuration value '{name}' must be a number greater than zero")
     return float(value)
 
@@ -954,70 +833,43 @@ def _resolve_llm_config(args: argparse.Namespace, config: Mapping[str, Any]) -> 
     )
 
 
-def resolve_query_generation_config(args: argparse.Namespace) -> QueryGenerationConfig:
+def _resolve_stage_settings(args, section, section_name, extra_settings):
+    settings = (
+        ("input_path", "input", _string_setting, None),
+        ("output_path", "output", _string_setting, None),
+        ("concurrency", "concurrency", _integer_setting, 1),
+        *extra_settings,
+    )
+    return {
+        name: validate(f"{section_name}.{name}", _first_defined(getattr(args, cli), section.get(name), default))
+        for name, cli, validate, default in settings
+    }
+
+
+def resolve_query_generation_config(args: argparse.Namespace, config=None) -> QueryGenerationConfig:
     """Resolve settings for ``generate`` with CLI taking precedence over JSON."""
 
-    config = load_config_file(args.config)
-    generation_section = _config_section(config, "query_generation")
-    method = normalize_query_method(
-        _first_defined(args.method, generation_section.get("method"), CUSTOM_METHOD)
-    )
-    prompt_file = _first_defined(args.prompt_file, generation_section.get("prompt_file"))
-    prompt_file = _string_setting("query_generation.prompt_file", prompt_file)
-    return QueryGenerationConfig(
-        input_path=_string_setting(
-            "query_generation.input_path",
-            _first_defined(args.input, generation_section.get("input_path")),
-        ),
-        output_path=_string_setting(
-            "query_generation.output_path",
-            _first_defined(args.output, generation_section.get("output_path")),
-        ),
-        llm=_resolve_llm_config(args, config),
-        method=method,
-        concurrency=_integer_setting(
-            "query_generation.concurrency",
-            _first_defined(args.concurrency, generation_section.get("concurrency"), 1),
-        ),
-        prompt_file=prompt_file,
-    )
+    config = load_config_file(args.config) if config is None else config
+    section = _config_section(config, "query_generation")
+    settings = _resolve_stage_settings(args, section, "query_generation", (
+        ("prompt_file", "prompt_file", _string_setting, None),
+    ))
+    method = normalize_query_method(_first_defined(args.method, section.get("method"), CUSTOM_METHOD))
+    return QueryGenerationConfig(**settings, llm=_resolve_llm_config(args, config), method=method)
 
 
-def resolve_retrieval_config(args: argparse.Namespace) -> RetrievalConfig:
+def resolve_retrieval_config(args: argparse.Namespace, config=None) -> RetrievalConfig:
     """Resolve settings for ``retrieve`` with CLI taking precedence over JSON."""
 
-    config = load_config_file(args.config)
-    retrieval_section = _config_section(config, "retrieval")
-    return RetrievalConfig(
-        input_path=_string_setting(
-            "retrieval.input_path",
-            _first_defined(args.input, retrieval_section.get("input_path")),
-        ),
-        output_path=_string_setting(
-            "retrieval.output_path",
-            _first_defined(args.output, retrieval_section.get("output_path")),
-        ),
-        url=_string_setting(
-            "retrieval.url",
-            _first_defined(args.retrieval_url, retrieval_section.get("url"), DEFAULT_RETRIEVAL_URL),
-        ),
-        timeout=_positive_number_setting(
-            "retrieval.timeout",
-            _first_defined(args.timeout, retrieval_section.get("timeout"), 30.0),
-        ),
-        concurrency=_integer_setting(
-            "retrieval.concurrency",
-            _first_defined(args.concurrency, retrieval_section.get("concurrency"), 1),
-        ),
-        fusion_method=_fusion_method_setting(
-            "retrieval.fusion_method",
-            _first_defined(args.fusion_method, retrieval_section.get("fusion_method"), DEFAULT_FUSION_METHOD),
-        ),
-        top_k=_integer_setting(
-            "retrieval.top_k",
-            _first_defined(args.top_k, retrieval_section.get("top_k"), DEFAULT_TOP_K),
-        ),
-    )
+    config = load_config_file(args.config) if config is None else config
+    section = _config_section(config, "retrieval")
+    settings = _resolve_stage_settings(args, section, "retrieval", (
+        ("url", "retrieval_url", _string_setting, DEFAULT_RETRIEVAL_URL),
+        ("timeout", "timeout", _positive_number_setting, 30.0),
+        ("fusion_method", "fusion_method", _fusion_method_setting, DEFAULT_FUSION_METHOD),
+        ("top_k", "top_k", _integer_setting, DEFAULT_TOP_K),
+    ))
+    return RetrievalConfig(**settings)
 
 
 def parse_args(
@@ -1045,7 +897,7 @@ def parse_args(
         type=int,
         help="Override query_generation.concurrency in all mode",
     )
-    parser.add_argument("--retrieval-input", help="Override retrieval.input_path in all mode")
+    parser.add_argument("--retrieval-input", help="Compatibility option. The all stage uses the newly generated query artifact.")
     parser.add_argument("--retrieval-output", help="Override retrieval.output_path in all mode")
     parser.add_argument(
         "--retrieval-concurrency",
@@ -1094,8 +946,7 @@ def parse_args(
     return args
 
 
-def _run_generate(args: argparse.Namespace) -> int:
-    config = resolve_query_generation_config(args)
+def _generate_artifact(config: QueryGenerationConfig) -> dict[str, Any]:
     config.llm.validate()
     generator = create_query_generator(config.llm, config.method, prompt_file=config.prompt_file)
     records = QueryGenerationRunner(generator).generate(
@@ -1112,7 +963,12 @@ def _run_generate(args: argparse.Namespace) -> int:
         prompt_file=config.prompt_file,
     )
     write_json_atomically(artifact, config.output_path)
-    summary = artifact["summary"]
+    return artifact
+
+
+def _run_generate(args: argparse.Namespace) -> int:
+    config = resolve_query_generation_config(args)
+    summary = _generate_artifact(config)["summary"]
     print(
         "Query generation complete: "
         f"method={config.method} "
@@ -1122,29 +978,37 @@ def _run_generate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_retrieve(args: argparse.Namespace) -> int:
-    config = resolve_retrieval_config(args)
+def _has_retrieval_error(record: Mapping[str, Any]) -> bool:
+    status = record.get("retrieval_status")
+    return status in ("failed", "partial_success") or bool(record.get("retrieval_error") and status != "skipped")
+
+
+def _load_retry_records(path, queries):
+    previous = _load_json(path, "previous retrieval result")
+    if not isinstance(previous, Mapping) or previous.get("artifact_type") != RETRIEVAL_ARTIFACT_TYPE:
+        raise ValueError("--retry-errors requires a retrieval evaluation artifact")
+    records = previous.get("records")
+    if not isinstance(records, list) or any(not isinstance(r, Mapping) for r in records):
+        raise ValueError("previous retrieval records must be an array of objects")
+    query_by_index = {q.sample_index: q for q in queries}
+    indices = [r.get("sample_index") for r in records]
+    if (any(type(index) is not int for index in indices) or len(set(indices)) != len(indices)
+            or len(query_by_index) != len(queries) or set(indices) != set(query_by_index)):
+        raise ValueError("previous results and query input must have matching unique sample indices")
+    for record in records:
+        query = query_by_index[record["sample_index"]]
+        if any(record.get(key) != getattr(query, key) for key in ("query", "queries", "expected_case_id", "call_sno")):
+            raise ValueError(f"previous result differs from query input for sample {query.sample_index}")
+    pending = [query_by_index[r["sample_index"]] for r in records if _has_retrieval_error(r)]
+    print(f"Retrying retrieval errors: {len(pending)}/{len(records)} samples")
+    return pending, records
+
+
+def _retrieve_artifact(config: RetrievalConfig, dataset=None, retry_errors=None) -> dict[str, Any]:
     queries = load_generated_query_records(config.input_path)
     previous_records = None
-    if getattr(args, "retry_errors", None):
-        previous = _load_json(args.retry_errors, "previous retrieval result")
-        if not isinstance(previous, Mapping) or previous.get("artifact_type") != RETRIEVAL_ARTIFACT_TYPE:
-            raise ValueError("--retry-errors requires a retrieval evaluation artifact")
-        previous_records = previous.get("records")
-        if not isinstance(previous_records, list) or any(not isinstance(r, Mapping) for r in previous_records):
-            raise ValueError("previous retrieval records must be an array of objects")
-        query_by_index = {q.sample_index: q for q in queries}
-        indices = [r.get("sample_index") for r in previous_records]
-        if len(set(indices)) != len(indices) or len(query_by_index) != len(queries) or set(indices) != set(query_by_index):
-            raise ValueError("previous results and query input must have matching unique sample indices")
-        for record in previous_records:
-            query = query_by_index[record["sample_index"]]
-            if any(record.get(key) != getattr(query, key) for key in ("query", "queries", "expected_case_id", "call_sno")):
-                raise ValueError(f"previous result differs from query input for sample {query.sample_index}")
-        queries = [query_by_index[r["sample_index"]] for r in previous_records
-                   if r.get("retrieval_status") in ("failed", "partial_success")
-                   or (r.get("retrieval_error") and r.get("retrieval_status") != "skipped")]
-        print(f"Retrying retrieval errors: {len(queries)}/{len(previous_records)} samples")
+    if retry_errors:
+        queries, previous_records = _load_retry_records(retry_errors, queries)
     records = RetrievalEvaluator(
         SearchRetriever(config.url, config.timeout),
         fusion_method=config.fusion_method,
@@ -1166,87 +1030,61 @@ def _run_retrieve(args: argparse.Namespace) -> int:
         fusion_method=config.fusion_method,
         top_k=config.top_k,
     )
-    if args.dataset:
-        _attach_annotated_metrics(artifact, args.dataset)
+    if dataset:
+        _attach_annotated_metrics(artifact, dataset)
     write_json_atomically(artifact, config.output_path)
-    if args.dataset:
+    return artifact
+
+
+def _run_retrieve(args: argparse.Namespace) -> int:
+    config = resolve_retrieval_config(args)
+    _print_retrieval_result(config, _retrieve_artifact(config, args.dataset, getattr(args, "retry_errors", None)))
+    return 0
+
+
+def _format_recalls(metrics):
+    return " ".join(f"R@{k}={metrics[f'recall_at_{k}']:.4f}" for k in METRIC_CUTOFFS)
+
+
+def _print_retrieval_result(config, artifact):
+    if "annotated_metrics" in artifact:
         _print_annotated_metrics(artifact["annotated_metrics"])
     _print_union_metrics(artifact)
     metrics = artifact["metrics"]
     print(
         "Retrieval evaluation complete: "
         f"total={metrics['total_samples']} success={metrics['successful_samples']} "
-        f"R@1={metrics['recall_at_1']:.4f} "
-        f"R@3={metrics['recall_at_3']:.4f} "
-        f"R@5={metrics['recall_at_5']:.4f} "
-        f"R@10={metrics['recall_at_10']:.4f} output={config.output_path}"
+        f"{_format_recalls(metrics)} output={config.output_path}"
     )
-    return 0
+
+
+def _all_generation_config(args, config):
+    generation_args = argparse.Namespace(**{
+        **vars(args),
+        "input": _first_defined(args.query_input, args.input),
+        "output": args.query_output,
+        "concurrency": _first_defined(args.query_concurrency, args.concurrency),
+    })
+    return resolve_query_generation_config(generation_args, config)
+
+
+def _all_retrieval_config(args, config, query_output):
+    retrieval_args = argparse.Namespace(**{
+        **vars(args),
+        "input": query_output,
+        "output": _first_defined(args.retrieval_output, args.output),
+        "concurrency": _first_defined(args.retrieval_concurrency, args.concurrency),
+    })
+    return resolve_retrieval_config(retrieval_args, config)
 
 
 def _run_all(args: argparse.Namespace) -> int:
-    """Run generation followed immediately by retrieval using both configs."""
-
-    generation_args = argparse.Namespace(**vars(args))
-    generation_args.input = args.query_input if args.query_input is not None else args.input
-    generation_args.output = args.query_output
-    generation_args.concurrency = (
-        args.query_concurrency if args.query_concurrency is not None else args.concurrency
-    )
-    generation_config = resolve_query_generation_config(generation_args)
-    generation_config.llm.validate()
-    generated_records = QueryGenerationRunner(
-        create_query_generator(
-            generation_config.llm, generation_config.method, prompt_file=generation_config.prompt_file
-        )
-    ).generate(
-        load_dialogue_samples(generation_config.input_path),
-        concurrency=generation_config.concurrency,
-        progress=True,
-    )
-    query_artifact = build_query_artifact(
-        generated_records,
-        input_path=generation_config.input_path,
-        model_name=generation_config.llm.model_name,
-        concurrency=generation_config.concurrency,
-        method=generation_config.method,
-        prompt_file=generation_config.prompt_file,
-    )
-    write_json_atomically(query_artifact, generation_config.output_path)
-
-    # In all-in-one mode the freshly generated artifact is the source of truth
-    # for retrieval, even if retrieval.input_path still points to an older file.
-    retrieval_args = argparse.Namespace(**vars(args))
-    retrieval_args.input = args.retrieval_input
-    retrieval_args.output = args.retrieval_output if args.retrieval_output is not None else args.output
-    retrieval_args.concurrency = (
-        args.retrieval_concurrency if args.retrieval_concurrency is not None else args.concurrency
-    )
-    retrieval_config = replace(
-        resolve_retrieval_config(retrieval_args),
-        input_path=generation_config.output_path,
-    )
-    retrieval_records = RetrievalEvaluator(
-        SearchRetriever(retrieval_config.url, retrieval_config.timeout),
-        fusion_method=retrieval_config.fusion_method,
-        top_k=retrieval_config.top_k,
-    ).evaluate(
-        load_generated_query_records(retrieval_config.input_path),
-        concurrency=retrieval_config.concurrency,
-        progress=True,
-    )
-    retrieval_artifact = build_retrieval_artifact(
-        retrieval_records,
-        input_path=retrieval_config.input_path,
-        retrieval_url=retrieval_config.url,
-        timeout=retrieval_config.timeout,
-        concurrency=retrieval_config.concurrency,
-        fusion_method=retrieval_config.fusion_method,
-        top_k=retrieval_config.top_k,
-    )
-    if args.dataset:
-        _attach_annotated_metrics(retrieval_artifact, args.dataset)
-    write_json_atomically(retrieval_artifact, retrieval_config.output_path)
+    """Run both stages, retrieving from the freshly written query artifact."""
+    config = load_config_file(args.config)
+    generation_config = _all_generation_config(args, config)
+    query_artifact = _generate_artifact(generation_config)
+    retrieval_config = _all_retrieval_config(args, config, generation_config.output_path)
+    retrieval_artifact = _retrieve_artifact(retrieval_config, args.dataset)
     _print_union_metrics(retrieval_artifact)
     if args.dataset:
         _print_annotated_metrics(retrieval_artifact["annotated_metrics"])
@@ -1258,10 +1096,7 @@ def _run_all(args: argparse.Namespace) -> int:
         f"method={generation_config.method} "
         f"generated={generation_summary['successful_samples']}/{generation_summary['total_samples']} "
         f"retrieved={retrieval_metrics['successful_samples']}/{retrieval_metrics['total_samples']} "
-        f"R@1={retrieval_metrics['recall_at_1']:.4f} "
-        f"R@3={retrieval_metrics['recall_at_3']:.4f} "
-        f"R@5={retrieval_metrics['recall_at_5']:.4f} "
-        f"R@10={retrieval_metrics['recall_at_10']:.4f} "
+        f"{_format_recalls(retrieval_metrics)} "
         f"query_output={generation_config.output_path} "
         f"result_output={retrieval_config.output_path}"
     )
@@ -1270,33 +1105,22 @@ def _run_all(args: argparse.Namespace) -> int:
 
 def _retry_until_success(args: argparse.Namespace) -> int:
     """Retry only retrieval errors, persisting merged results after every round."""
-    retry_args = argparse.Namespace(**vars(args))
-    retry_args.stage = "retrieve"
+    config_file = load_config_file(args.config)
     if args.stage == "all":
-        generation_args = argparse.Namespace(**vars(args))
-        generation_args.input = args.query_input if args.query_input is not None else args.input
-        generation_args.output = args.query_output
-        generation_args.concurrency = args.query_concurrency if args.query_concurrency is not None else args.concurrency
-        generation = resolve_query_generation_config(generation_args)
-        retry_args.input = args.retrieval_input
-        retry_args.output = args.retrieval_output if args.retrieval_output is not None else args.output
-        retry_args.concurrency = args.retrieval_concurrency if args.retrieval_concurrency is not None else args.concurrency
-        config = resolve_retrieval_config(retry_args)
-        retry_args.input = generation.output_path
-    config = resolve_retrieval_config(retry_args)
-    retry_args.retry_errors = config.output_path
+        generation = _all_generation_config(args, config_file)
+        config = _all_retrieval_config(args, config_file, generation.output_path)
+    else:
+        config = resolve_retrieval_config(args, config_file)
     while True:
         artifact = _load_json(config.output_path, "retrieval result")
-        pending = sum(record.get("retrieval_status") in ("failed", "partial_success")
-                      or bool(record.get("retrieval_error") and record.get("retrieval_status") != "skipped")
-                      for record in artifact["records"])
+        pending = sum(_has_retrieval_error(record) for record in artifact["records"])
         if not pending:
             print("No retrieval errors remain.", flush=True)
             return 0
         print(f"{pending} samples have retrieval errors; retrying in {args.internal_time:g} seconds.", flush=True)
         time.sleep(args.internal_time)
-        _run_retrieve(retry_args)
-
+        artifact = _retrieve_artifact(config, args.dataset, retry_errors=config.output_path)
+        _print_retrieval_result(config, artifact)
 
 
 def main(argv: Sequence[str] | None = None, *, forced_stage: str | None = None) -> int:

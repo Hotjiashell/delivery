@@ -12,7 +12,9 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
+
+from workflow import render_prompt
 
 CUSTOM_METHOD = "custom"
 CUSTOM_MULTI_METHOD = "custom_multi"
@@ -101,14 +103,7 @@ def normalize_query_method(method: str) -> str:
     return normalized
 
 
-def extract_query(model_content: str) -> str:
-    """Extract ``query`` from a single-query JSON response.
-
-    Some model providers include a Markdown fence while others return the JSON
-    object directly, so both forms are accepted.  We intentionally reject a
-    malformed answer instead of silently sending arbitrary text to retrieval.
-    """
-
+def _response_objects(model_content: str) -> Iterator[dict[str, Any]]:
     if not isinstance(model_content, str) or not model_content.strip():
         raise QueryGenerationError("model returned empty content")
 
@@ -124,7 +119,20 @@ def extract_query(model_content: str) -> str:
             parsed = json.loads(candidate)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict) and isinstance(parsed.get("query"), str):
+        if isinstance(parsed, dict):
+            yield parsed
+
+
+def extract_query(model_content: str) -> str:
+    """Extract ``query`` from a single-query JSON response.
+
+    Some model providers include a Markdown fence while others return the JSON
+    object directly, so both forms are accepted.  We intentionally reject a
+    malformed answer instead of silently sending arbitrary text to retrieval.
+    """
+
+    for parsed in _response_objects(model_content):
+        if isinstance(parsed.get("query"), str):
             query = parsed["query"].strip()
             if query:
                 return query
@@ -140,23 +148,7 @@ def extract_queries(model_content: str, *, max_queries: int = MAX_MULTI_QUERIES)
     preserving order, and the result is capped at ``max_queries``.
     """
 
-    if not isinstance(model_content, str) or not model_content.strip():
-        raise QueryGenerationError("model returned empty content")
-
-    candidates = re.findall(
-        r"```(?:json)?\s*(\{.*?\})\s*```",
-        model_content,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    candidates.append(model_content.strip())
-
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
+    for parsed in _response_objects(model_content):
         raw_query = parsed.get("query")
         if isinstance(raw_query, str):
             raw_values: list[Any] = [raw_query]
@@ -257,7 +249,7 @@ class _PromptGeneratorBase:
             raise ValueError("dialogue must not be empty")
         # The prompt includes a literal JSON example, whose braces must not be
         # interpreted as ``str.format`` fields.
-        return self._prompt_template.replace("{dialogue}", dialogue)
+        return render_prompt(self._prompt_template, dialogue=dialogue)
 
 
 class PromptQueryGenerator(_PromptGeneratorBase, QueryGenerator):

@@ -19,13 +19,17 @@ by descending occurrence count and includes their associated conversations.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from evaluate import QUERY_ARTIFACT_TYPE, RETRIEVAL_ARTIFACT_TYPE, write_json_atomically, calculate_annotated_metrics
+# Support both direct CLI execution and package imports.
+if __name__ == "__main__" and __spec__ is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from workflow import read_json
+from query_rewrite.evaluate import QUERY_ARTIFACT_TYPE, RETRIEVAL_ARTIFACT_TYPE, write_json_atomically, calculate_annotated_metrics
 
 
 DEFAULT_CUTOFF = 10
@@ -33,14 +37,7 @@ DEFAULT_CUTOFF = 10
 
 def _load_result_artifact(path: str | Path) -> Mapping[str, Any]:
     source = Path(path)
-    try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"result file does not exist: {source}") from exc
-    except OSError as exc:
-        raise ValueError(f"could not read result file {source}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"result file is not valid JSON: {source}: {exc}") from exc
+    payload = read_json(source, "result file")
 
     if not isinstance(payload, Mapping):
         raise ValueError(f"result file root must be a JSON object: {source}")
@@ -74,8 +71,8 @@ def _load_query_records(
     if query_path is None:
         return {}
     try:
-        query_payload = json.loads(query_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        query_payload = read_json(query_path)
+    except (OSError, ValueError):
         return {}
     if not isinstance(query_payload, Mapping) or query_payload.get("artifact_type") != QUERY_ARTIFACT_TYPE:
         return {}
@@ -105,14 +102,7 @@ def load_case_summary(path: str | Path) -> Mapping[str, Any]:
     """Load a ``case_id -> {"case_name": ..., "text": ...}`` lookup table."""
 
     source = Path(path)
-    try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"case summary file does not exist: {source}") from exc
-    except OSError as exc:
-        raise ValueError(f"could not read case summary file {source}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"case summary file is not valid JSON: {source}: {exc}") from exc
+    payload = read_json(source, "case summary file")
 
     if not isinstance(payload, Mapping):
         raise ValueError(f"case summary file root must be a JSON object: {source}")
@@ -191,7 +181,7 @@ def collect_badcases(
         if dataset_path is None:
             raise ValueError("--retrievable-only requires --dataset")
         try:
-            samples = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
+            samples = read_json(dataset_path)
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not load annotated dataset: {exc}") from exc
         metrics = calculate_annotated_metrics(result_payload["records"], samples)
@@ -295,7 +285,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Miss cutoff, e.g. 10 for top-10 (default: 10)",
     )
     parser.add_argument("--retrievable-only", action="store_true", help="Only collect samples annotated can_retrieve=true; requires --dataset")
-    parser.add_argument("--dataset", help="Annotated dataset used by evaluate_annotated.py")
+    parser.add_argument("--dataset", help="Annotated dataset used by evaluate.py")
     parser.add_argument("--output", required=True, help="Output JSON report path")
     return parser
 

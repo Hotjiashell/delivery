@@ -1,9 +1,10 @@
 """Budgeted keyword research and non-transitive one-hop relation expansion."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
 import sys
-import math
 import unicodedata
+
+from extract_knowledge.embedding import unit_vector, vectors_valid
+from workflow import run_batch
 
 
 def normalized(value):
@@ -42,59 +43,73 @@ class CandidateIndex:
 
     @staticmethod
     def unit_vectors(values):
-        if __package__:
-            from .embedding import vectors_valid
-        else:
-            from embedding import vectors_valid
         vectors_valid(list(values.values()), len(values))
-        result = {}
-        for text, vector in values.items():
-            norm = math.hypot(*vector)
-            result[text] = [x / norm for x in vector]
-        return result
+        return {text: unit_vector(vector) for text, vector in values.items()}
+
+
+    def _direct_matches(self, keys, cases):
+        texts = [normalized(case[field]) for case in cases for field in ("title", "content")]
+        matches = []
+        for key in keys:
+            pattern = re.escape(key)
+            if re.fullmatch(r"[a-z0-9_]", key[0]):
+                pattern = r"(?<![a-z0-9_])" + pattern
+            if re.fullmatch(r"[a-z0-9_]", key[-1]):
+                pattern += r"(?![a-z0-9_])"
+            if any(re.search(pattern, text) for text in texts):
+                matches.append(key)
+        return matches
+
+    def _embedding_scores(self, keys, cases, cache):
+        chunks = list(dict.fromkeys(chunk for case in cases for chunk in case_chunks(case)))
+        missing = [chunk for chunk in chunks if chunk not in cache]
+        if missing:
+            cache.update(self.unit_vectors(self.embed(missing)))
+        evidence = [cache[chunk] for chunk in chunks]
+        dimension = len(evidence[0])
+        if any(len(vector) != dimension for vector in evidence):
+            raise ValueError("candidate embedding dimensions differ")
+
+        scores = {}
+        for key in keys:
+            documents = [self.vectors[doc] for doc in self.documents[key]]
+            if any(len(vector) != dimension for vector in documents):
+                raise ValueError("candidate embedding dimensions differ")
+            scores[key] = max(sum(a * b for a, b in zip(left, right))
+                              for left in evidence for right in documents)
+        return scores
 
     def select(self, keyword, cases, selected, cache):
         # Each round appends at most 20; old candidates never get replaced.
         capacity = min(20, 40 - len(selected))
+        excluded = {normalized(keyword), *(normalized(word) for word in selected)}
+        remaining = [key for key in self.words if key not in excluded]
         if capacity <= 0:
-            return [], {'added': [], 'embedding_error': None}
-        excluded = {normalized(keyword), *(normalized(w) for w in selected)}
-        remaining = [k for k in self.words if k not in excluded]
+            return [], self._selection_trace([], {}, None)
         if not remaining or not cases:
-            return [], {'added': [], 'embedding_error': self.error}
-        texts = [normalized(c[field]) for c in cases for field in ('title', 'content')]
-        direct = []
-        for key in remaining:
-            pattern = re.escape(key)
-            if key[0].isascii() and (key[0].isalnum() or key[0] == '_'):
-                pattern = r'(?<![a-z0-9_])' + pattern
-            if key[-1].isascii() and (key[-1].isalnum() or key[-1] == '_'):
-                pattern += r'(?![a-z0-9_])'
-            if any(re.search(pattern, text) for text in texts):
-                direct.append(key)
+            return [], self._selection_trace([], {}, self.error)
+
+        direct = self._direct_matches(remaining, cases)
+        matched = set(direct)
+        unmatched = [key for key in remaining if key not in matched]
         scores, error = {}, self.error
-        if len(direct) < capacity and self.embed and self.vectors:
+        if unmatched and len(direct) < capacity and self.embed and self.vectors:
             try:
-                chunks = list(dict.fromkeys(t for c in cases for t in case_chunks(c)))
-                missing = [t for t in chunks if t not in cache]
-                if missing:
-                    cache.update(self.unit_vectors(self.embed(missing)))
-                for key in remaining:
-                    if key in direct:
-                        continue
-                    if any(len(cache[t]) != len(self.vectors[d]) for t in chunks for d in self.documents[key]):
-                        raise ValueError('candidate embedding dimensions differ')
-                    scores[key] = max(sum(a*b for a, b in zip(cache[t], self.vectors[d]))
-                                      for t in chunks for d in self.documents[key])
+                scores = self._embedding_scores(unmatched, cases, cache)
             except Exception as exc:
                 error = type(exc).__name__
-                scores = {}
         ranked = direct + sorted(scores, key=lambda key: (-scores[key], key))
         added = [self.words[key] for key in ranked[:capacity]]
-        trace = {'added': [{'keyword': self.words[key], 'method': 'direct' if key in direct else 'embedding',
-                            **({'score': scores[key]} if key in scores else {})} for key in ranked[:capacity]],
-                 'embedding_error': error}
-        return added, trace
+        return added, self._selection_trace(ranked[:capacity], scores, error)
+
+    def _selection_trace(self, keys, scores, error):
+        added = []
+        for key in keys:
+            entry = {"keyword": self.words[key], "method": "direct"}
+            if key in scores:
+                entry.update(method="embedding", score=scores[key])
+            added.append(entry)
+        return {"added": added, "embedding_error": error}
 
 
 def investigate(keyword, seeds, known_keywords, model, settings, retrieve, candidates=None):
@@ -108,9 +123,9 @@ def investigate(keyword, seeds, known_keywords, model, settings, retrieve, candi
                                      for w in known_keywords])
     def output(**values):
         return {**values, 'candidate_selections': selections,
-                'candidate_embedding_failed': any(s['embedding_error'] for s in selections)}
+                'candidate_embedding_failed': any(s['embedding_error'] is not None for s in selections)}
     try:
-        for step in range(settings['max_searches'] + 1):
+        for _ in range(settings['max_searches'] + 1):
             if query is not None:
                 if len(queries) >= settings['max_searches']:
                     raise ValueError('research retrieval budget exhausted')
@@ -119,8 +134,9 @@ def investigate(keyword, seeds, known_keywords, model, settings, retrieve, candi
                 payload = retrieve(query).get('retrieval_result')
                 if not isinstance(payload, dict):
                     raise ValueError('invalid retrieval result')
-                ranked = sorted((int(str(k)[3:]), v) for k, v in payload.items()
-                                if re.fullmatch(r'top\d+', str(k), re.I) and isinstance(v, dict))
+                ranked = sorted(((int(str(k)[3:]), v) for k, v in payload.items()
+                                 if re.fullmatch(r'top\d+', str(k), re.I) and isinstance(v, dict)),
+                                key=lambda item: item[0])
                 for _, case in ranked[:settings['top_k']]:
                     item = {'title': str(case.get('case_title') or ''), 'content': str(case.get('content') or '')}
                     if not item['title'] or not item['content']:
@@ -130,7 +146,7 @@ def investigate(keyword, seeds, known_keywords, model, settings, retrieve, candi
                 queries.append(query)
             added, selection = candidates.select(keyword, evidence, selected, vector_cache)
             selected.extend(added)
-            selections.append({**selection, 'known_keywords': list(selected)})
+            selections.append({**selection, 'selected_candidate_keywords': list(selected)})
             if selection['embedding_error']:
                 print(f'{prefix} 候选 embedding 失败，仅使用直接匹配并保留已有候选', file=sys.stderr, flush=True)
             data = {'keyword': keyword, 'known_keywords': list(selected), 'cases': list(evidence),
@@ -170,28 +186,16 @@ def enrich(tasks, groups, model, settings, canonical, save, out, retrieve=None, 
             eligible.append((key, items))
     candidates = CandidateIndex(tasks if eligible else [], embed)
     def research(item):
-        key, items = item
+        _, items = item
         seeds = []
         for task in items:
             case = {'title': task['gt_case_title'], 'content': task['gt_case_content']}
             if case not in seeds:
                 seeds.append(case)
-        return key, investigate(items[0]['keyword'], seeds, known, model, settings, retrieve, candidates)
-    print(f'[research] 0/{len(eligible)} 待调研={len(eligible)} 跳过={len(buckets) - len(eligible)} '
-          f'并发={settings["concurrency"]}', file=sys.stderr, flush=True)
-    completed, failed = 0, 0
-    by_key = {}
-    with ThreadPoolExecutor(max_workers=settings['concurrency']) as pool:
-        futures = [pool.submit(research, item) for item in eligible]
-        for future in as_completed(futures):
-            key, result = future.result()
-            by_key[key] = result
-            completed += 1
-            failed += result['status'] != 'success'
-            print(f'[research] {completed}/{len(eligible)} 成功={completed - failed} 失败={failed}',
-                  file=sys.stderr, flush=True)
-    # Retain input order so downstream relation and cluster ordering stays stable.
-    results = {key: by_key[key] for key, _ in eligible}
+        return investigate(items[0]['keyword'], seeds, known, model, settings, retrieve, candidates)
+    outcomes = run_batch(eligible, research, settings["concurrency"], stage="research",
+                         succeeded=lambda result: result["status"] == "success")
+    results = {key: result for (key, _), result in zip(eligible, outcomes)}
     save(out / '03_research_results.json', results)
     return results
 
@@ -213,11 +217,12 @@ def expand(clusters, relations, canonical, digest):
         row = dict(selected[0])
         records = {r['id']: r for c in selected for r in c['records']}
         aliases = list(dict.fromkeys(a for c in selected for a in c['aliases']))
+        alias_keys = {canonical(alias) for alias in aliases}
         row.update(id=digest(sorted(c['id'] for c in selected))[:16], records=list(records.values()),
                    count=len(records), gt_case_count=len({r['expected_case_id'] for r in records.values()}),
                    aliases=aliases, concepts=list(dict.fromkeys(x for c in selected for x in c['concepts'])),
-                   relations=[r for r in relations if canonical(r['source']) in {canonical(a) for a in aliases}
-                              and canonical(r['target']) in {canonical(a) for a in aliases}],
+                   relations=[r for r in relations if canonical(r['source']) in alias_keys
+                              and canonical(r['target']) in alias_keys],
                    relation_members=[{'keyword': c['keyword'], 'desc': c['desc']} for c in selected])
         result.append(row)
     return sorted(result, key=lambda c: (-c['count'], canonical(c['keyword'])))

@@ -2,50 +2,33 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from functools import partial
+from threading import Lock
+from traceback import extract_tb
 import hashlib
-import glob
 import json
-import math
-import os
 from pathlib import Path
 import random
 import re
 import sys
-import tempfile
 import time
-import unicodedata
 
-if __package__:
-    from .build_eval_prompt import DEFAULT_TEMPLATE, build_prompt
-    from .clustering import validate_partition, fuse
-    from .embedding import precluster
-else:
-    from build_eval_prompt import DEFAULT_TEMPLATE, build_prompt
-    from clustering import validate_partition, fuse
-    from embedding import precluster
+# Support both direct CLI execution and package imports.
+if __name__ == "__main__" and __spec__ is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
-if not __package__:
-    sys.path.insert(0, str(ROOT))
+from extract_knowledge.build_eval_prompt import DEFAULT_TEMPLATE, build_prompt
+from extract_knowledge.clustering import diverse, fuse, validate_partition
+from extract_knowledge.config import HERE, load_config
+from extract_knowledge.embedding import embed_texts, precluster
+from extract_knowledge.feedback import refine
+from extract_knowledge.research import enrich, expand, normalized as canonical
+from query_rewrite.gen_query import QueryGenerationError, extract_queries
+from workflow import read_json, render_prompt, run_batch, save_json as save
 
 
-def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def save(path, value):
-    """Atomic replacement, including checkpoints written by independent workers."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                     prefix=".writing-", delete=False) as f:
-        temporary = Path(f.name)
-        json.dump(value, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    temporary.replace(path)
+CLUSTER_FIELDS = ("keyword", "desc", "aliases", "concepts", "relations", "relation_members")
 
 
 def load_prompts(path):
@@ -69,27 +52,8 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def canonical(value):
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value)).strip().casefold()
-
-
 def text(value):
     return value.strip() if isinstance(value, str) else ""
-
-
-def diverse(records, limit):
-    """Round robin over GT cases; deterministic and never more than limit."""
-    buckets = {}
-    for row in records:
-        buckets.setdefault(row["expected_case_id"], []).append(row)
-    result = []
-    for i in range(max((len(v) for v in buckets.values()), default=0)):
-        for bucket in buckets.values():
-            if i < len(bucket):
-                result.append(bucket[i])
-                if len(result) == limit:
-                    return result
-    return result
 
 
 def load_records(paths, cases=None, dialogues=None):
@@ -122,8 +86,11 @@ def load_records(paths, cases=None, dialogues=None):
                     raise ValueError("缺少 GT 案例正文，请配置 cases 文件（case_id -> {case_name, text}）")
                 if not case_id or not dialogue or not title:
                     raise ValueError("缺少 GT ID、对话或 GT 标题；可用 --cases / --dialogues 补齐")
-                queries = list(dict.fromkeys([text(raw.get("query"))] + [text(q) for q in (raw.get("queries") or []) if isinstance(q, str)]))
-                queries = [q for q in queries if q]
+                raw_queries = raw.get("queries")
+                queries = [text(raw.get("query"))]
+                if isinstance(raw_queries, list):
+                    queries.extend(map(text, raw_queries))
+                queries = list(dict.fromkeys(q for q in queries if q))
                 # Same dialogue from multiple evaluation runs is counted once;
                 # all queries and provenance remain available.
                 key = digest([case_id, dialogue])
@@ -187,26 +154,29 @@ def validate(stage, obj):
             raise ValueError("过滤结果需要 covered 布尔值及 reason")
         if obj["covered"] and not text(obj.get("matched_knowledge")):
             raise ValueError("已覆盖必须引用 matched_knowledge")
-    else:
-        for name in ("knowledge",):
-            if not text(obj.get(name)):
-                raise ValueError(f"抽取缺少非空字符串 {name}")
+    elif stage in ("extract", "feedback_revise"):
+        if not text(obj.get("knowledge")):
+            raise ValueError("抽取缺少非空字符串 knowledge")
         if "reason" in obj and not text(obj["reason"]):
             raise ValueError("抽取 reason 如提供必须为非空字符串")
+    else:
+        raise ValueError(f"未知模型阶段：{stage}")
     return obj
 
 
 def parse_result(stage, raw, data):
     """Stages permitting analysis use the last fenced JSON as the final answer."""
-    if stage in ("keywords", "merge", "extract", "feedback_query", "feedback_review", "feedback_revise", "research"):
+    if stage == "feedback_query":
+        return validate(stage, {"queries": extract_queries(raw)})
+    if stage in ("keywords", "merge", "extract", "feedback_review", "feedback_revise", "research"):
         blocks = re.findall(r"```(?:json)?[ \t]*\r?\n(.*?)```", raw, flags=re.I | re.S)
         content = blocks[-1].strip() if blocks else raw.strip()
     else:
         content = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
-    if stage == "feedback_query":
-        from query_rewrite.gen_query import extract_queries
-        return validate(stage, {"queries": extract_queries(raw)})
-    result = validate(stage, json.loads(content))
+    return check_result(stage, validate(stage, json.loads(content)), data)
+
+
+def check_result(stage, result, data):
     if stage == "research":
         if result['action'] == 'search' and not data['can_search']:
             raise ValueError('调研预算耗尽，必须 summarize')
@@ -219,61 +189,63 @@ def parse_result(stage, raw, data):
     return result
 
 
+MODEL_FIELDS = {
+    "research": ("keyword", "known_keywords", "cases", "previous_queries", "can_search"),
+    "feedback_query": ("knowledge", "chat_content"),
+    "feedback_review": ("knowledge", "examples"),
+    "feedback_revise": ("keyword", "desc", "relations", "relation_members", "knowledge",
+                        "existing_knowledge", "examples", "review", "retrieval_failures"),
+    "keywords": ("gt_case_title", "records"),
+    "describe": ("gt_case_title", "gt_case_content", "keyword"),
+    "merge": ("keywords",),
+    "filter": ("keyword", "desc", "existing_knowledge", *CLUSTER_FIELDS[2:]),
+    "extract": (*CLUSTER_FIELDS, "examples"),
+}
+REQUIRED_MODEL_FIELDS = {
+    stage: MODEL_FIELDS[stage] for stage in ("research", "describe", "merge")
+}
+REQUIRED_MODEL_FIELDS["extract"] = ("examples",)
+EXAMPLE_FIELDS = ("chat_content", "gt_case_title")
+MODEL_RECORD_FIELDS = {
+    "research": {"cases": ("title", "content")},
+    "keywords": {"records": ("chat_content", "queries")},
+    "extract": {"examples": (*EXAMPLE_FIELDS, "queries")},
+    "feedback_review": {"examples": EXAMPLE_FIELDS},
+    "feedback_revise": {"examples": (*EXAMPLE_FIELDS, "queries"),
+                        "retrieval_failures": (*EXAMPLE_FIELDS, "queries", "retrieved_titles")},
+}
+
+
 def model_input(stage, data):
     """Whitelist semantic fields at the model boundary; retain metadata locally."""
-    def example(row):
-        return {name: row[name] for name in ("chat_content", "gt_case_title", "queries")}
-
-    if stage == "research":
-        return {'keyword': data['keyword'], 'known_keywords': data['known_keywords'],
-                'cases': [{k: c[k] for k in ('title', 'content')} for c in data['cases']],
-                'previous_queries': data['previous_queries'], 'can_search': data['can_search']}
-    if stage.startswith("feedback_"):
-        fields = {
-            "feedback_query": ("knowledge", "chat_content"),
-            "feedback_review": ("knowledge", "examples"),
-            "feedback_revise": ("keyword", "desc", "relations", "relation_members", "knowledge", "existing_knowledge", "examples", "review", "retrieval_failures"),
-        }[stage]
-        payload = {k: data[k] for k in fields if k in data}
-        for name in ("examples", "retrieval_failures"):
-            if name in payload:
-                allowed = ("chat_content", "gt_case_title")
-                if stage == "feedback_revise":
-                    allowed += ("queries",)
-                if name == "retrieval_failures":
-                    allowed += ("queries", "retrieved_titles")
-                payload[name] = [{k: r[k] for k in allowed if k in r} for r in payload[name]]
-        return payload
+    if stage not in MODEL_FIELDS:
+        raise ValueError(f"未知模型阶段：{stage}")
     if stage == "keywords":
-        return {"gt_case_title": data.get("gt_case_title", ""),
-                "records": [{name: row[name] for name in ("chat_content", "queries")}
-                            for row in data.get("records", [])]}
-    if stage == "describe":
-        return {name: data[name] for name in ("gt_case_title", "gt_case_content", "keyword")}
-    if stage == "merge":
-        return {"keywords": data["keywords"]}
-    if stage == "filter":
-        payload = {name: data[name] for name in ("keyword", "desc", "existing_knowledge", "aliases", "concepts", "relations", "relation_members") if name in data}
-        if data.get("desc"):
-            payload["keyword"] = data["keyword"] + "：" + data["desc"]
-        return payload
-    if stage == "extract":
-        return {**{name: data[name] for name in ("keyword", "desc", "aliases", "concepts", "relations", "relation_members") if name in data},
-                "examples": [example(row) for row in data["examples"]]}
-    raise ValueError(f"未知模型阶段：{stage}")
+        data = {"gt_case_title": "", "records": [], **data}
+    required = REQUIRED_MODEL_FIELDS.get(stage, ())
+    payload = {name: data[name] for name in MODEL_FIELDS[stage] if name in data or name in required}
+    for name, fields in MODEL_RECORD_FIELDS.get(stage, {}).items():
+        if name not in payload:
+            continue
+        if stage in ("research", "keywords", "extract"):
+            payload[name] = [{field: row[field] for field in fields} for row in payload[name]]
+        else:
+            payload[name] = [{field: row[field] for field in fields if field in row} for row in payload[name]]
+    if stage == "filter" and data.get("desc"):
+        payload["keyword"] = data["keyword"] + "：" + data["desc"]
+    return payload
 
 
 class Model:
-    def __init__(self, args, llm):
-        from openai import OpenAI
+    def __init__(self, args, llm, *, required_prompts=()):
+        from openai import APIError, OpenAI
         self.args = args
         self.templates = load_prompts(args.prompts_file)
-        if getattr(args, "feedback", {}).get("enabled"):
-            missing = {"feedback_review", "feedback_revise"} - self.templates.keys()
-            if missing:
-                raise ValueError(f"提示词文件缺少反馈阶段：{', '.join(sorted(missing))}")
-        if getattr(args, 'research', {}).get('enabled') and 'research' not in self.templates:
-            raise ValueError('提示词文件缺少 research 阶段')
+        missing = set(required_prompts) - self.templates.keys()
+        if missing:
+            raise ValueError(f"提示词文件缺少阶段：{', '.join(sorted(missing))}")
+        self._api_error = APIError
+        self._api_key = llm["api_key"]
         self.model = llm["model_name"]
         self.client = OpenAI(base_url=llm["base_url"], api_key=llm["api_key"],
                              timeout=args.timeout, max_retries=0)
@@ -281,84 +253,99 @@ class Model:
 
     def task(self, stage, data):
         data = model_input(stage, data)
-        templates = self.templates
         if stage == "feedback_query":
-            # Bind both placeholders in one pass so user data cannot become template syntax.
-            prompt = re.sub(r"\{(knowledge|dialogue)\}",
-                            lambda m: data['knowledge'] if m[1] == 'knowledge' else data['chat_content'],
-                            self.feedback_query_template)
+            prompt = render_prompt(self.feedback_query_template, knowledge=data["knowledge"],
+                                   dialogue=data["chat_content"])
         else:
-            prompt = templates[stage].replace("{input}", json.dumps(data, ensure_ascii=False))
+            prompt = render_prompt(self.templates[stage], input=json.dumps(data, ensure_ascii=False))
         key = digest([stage, prompt, self.identity, self.args.max_tokens])
         path = Path(self.args.output_dir) / "calls" / stage / f"{key}.json"
-        if self.args.resume and path.exists():
-            try:
-                cached = read_json(path)
-                if cached["status"] == "success":
-                    cached["result"] = validate(stage, cached["result"])
-                    if stage == 'research':
-                        # Recheck budget and entity constraints on cached responses as well.
-                        parse_result(stage, json.dumps(cached['result'], ensure_ascii=False), data)
-                    if stage == "merge":
-                        validate_partition(cached["result"], data["keywords"])
-                    return {**cached, "cached": True}
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
+        cached = self._read_checkpoint(path, stage, data)
+        if cached is not None:
+            return cached
         trace = {"stage": stage, "key": key, "prompt": prompt, "input": data,
                  "configuration": self.identity, "attempts": [], "status": "failed"}
         for attempt in range(self.args.retries + 1):
-            raw = None
-            try:
-                response = self.client.chat.completions.create(
-                    model=self.model, messages=[{"role": "user", "content": prompt}],
-                    temperature=self.identity["temperature"], max_tokens=self.args.max_tokens,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}})
-                raw = response.choices[0].message.content
-                if response.choices[0].finish_reason == "length":
-                    raise ValueError("模型输出被截断，调大 --max-tokens")
-                if not isinstance(raw, str):
-                    raise ValueError("模型返回空内容")
-                result = parse_result(stage, raw, data)
-                trace["result"] = result
-                trace["status"] = "success"
-                trace["attempts"].append({"response": raw})
-                save(path, trace)
-                return trace
-            except Exception as exc:
-                # Never retain exception messages that may include credentials/HTTP bodies.
-                trace["attempts"].append({"response": raw, "error_type": type(exc).__name__,
-                                          "error": str(exc) if isinstance(exc, ValueError) else "模型调用失败"})
-                save(path, trace)
-                if attempt < self.args.retries:
-                    time.sleep(min(20, 2 ** attempt) + random.random())
+            result, detail = self._attempt(stage, prompt, data)
+            trace["attempts"].append(detail)
+            if result is not None:
+                trace.update(status="success", result=result)
+            save(path, trace)
+            if result is not None or detail.get("error_category") == "internal":
+                break
+            if attempt < self.args.retries:
+                time.sleep(min(20, 2 ** attempt) + random.random())
         return trace
+
+    def _read_checkpoint(self, path, stage, data):
+        if not self.args.resume or not path.exists():
+            return None
+        try:
+            cached = read_json(path)
+            if cached["status"] == "success":
+                result = check_result(stage, validate(stage, cached["result"]), data)
+                return {**cached, "result": result, "cached": True}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def _attempt(self, stage, prompt, data):
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model, messages=[{"role": "user", "content": prompt}],
+                temperature=self.identity["temperature"], max_tokens=self.args.max_tokens,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+        except self._api_error as exc:
+            return None, {"response": None, "error_type": type(exc).__name__,
+                          "error": "模型 API 调用失败", "error_category": "api"}
+        except Exception as exc:
+            return None, {"response": None, **_internal_error(exc, self._api_key)}
+
+        raw = None
+        try:
+            if not response.choices:
+                raise ValueError("模型未返回候选答案")
+            choice = response.choices[0]
+            raw = choice.message.content
+            if choice.finish_reason == "length":
+                raise ValueError("模型输出被截断，调大 --max-tokens")
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("模型返回空内容")
+            return parse_result(stage, raw, data), {"response": raw}
+        except (ValueError, QueryGenerationError) as exc:
+            return None, {"response": raw, "error_type": type(exc).__name__, "error": str(exc),
+                          "error_category": "invalid_response"}
+        except Exception as exc:
+            return None, {"response": raw, **_internal_error(exc, self._api_key)}
+
+
+def _internal_error(exc, api_key=None):
+    frame = extract_tb(exc.__traceback__)[-1]
+    message = str(exc)
+    if isinstance(api_key, str) and api_key:
+        message = message.replace(api_key, "[redacted]")
+    return {"error_type": type(exc).__name__, "error": message, "error_category": "internal",
+            "location": f"{Path(frame.filename).name}:{frame.lineno} ({frame.name})"}
 
 
 def parallel(stage, tasks, model, concurrency, output):
-    results = [None] * len(tasks)
-    failed = cached = completed = 0
-    print(f"[{stage}] 0/{len(tasks)}", file=sys.stderr, flush=True)
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = {pool.submit(model.task, stage, task): i for i, task in enumerate(tasks)}
-        for future in as_completed(futures):
-            i = futures[future]
-            try:
-                result = future.result()
-            except Exception as exc:
-                result = {"status": "failed", "error_type": type(exc).__name__, "input": tasks[i]}
-            results[i] = result
-            completed += 1
-            failed += result["status"] != "success"
-            cached += bool(result.get("cached"))
-            print(f"\r[{stage}] {completed}/{len(tasks)} 成功={completed-failed} 失败={failed} 缓存={cached}",
-                  end="\n" if completed == len(tasks) else "", file=sys.stderr, flush=True)
+    def call(task):
+        try:
+            return model.task(stage, task)
+        except OSError:
+            # An artifact write failure must reach the CLI.
+            raise
+        except Exception as exc:
+            return {"status": "failed", **_internal_error(exc), "input": task}
+
+    results = run_batch(tasks, call, concurrency, stage=stage,
+                        succeeded=lambda result: result["status"] == "success",
+                        cached=lambda result: bool(result.get("cached")))
     save(output, results)
     return results
 
 
-def run(args, llm):
-    out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
+def _load_inputs(args, out):
     knowledge = Path(args.knowledge).read_text(encoding="utf-8")
     cases = read_json(args.cases) if args.cases else None
     dialogues = None
@@ -371,25 +358,38 @@ def run(args, llm):
     if not records:
         raise ValueError("没有有效 badcase，详见 input_issues.json")
     save(out / "existing_knowledge.json", {"source": args.knowledge, "content": knowledge})
+    return records, issues, paths, knowledge
+
+
+def _cluster_by_gt(records, out):
     groups = {}
     for row in records:
         groups.setdefault(row["expected_case_id"], []).append(row)
     gt_groups = [{"case_id": k, "count": len(v), "records": v} for k, v in sorted(groups.items())]
     save(out / "02_gt_clusters.json", gt_groups)
-    model = Model(args, llm)
-    save(out / "prompt_templates.json", model.templates)
+    return groups, gt_groups
+
+
+def _keyword_tasks(gt_groups, batch_size, out):
     tasks = []
     for group in gt_groups:
         selected = group["records"]
-        if len(selected) > args.keyword_batch_size:
-            selected = random.Random(digest([group["case_id"], selected])).sample(selected, args.keyword_batch_size)
+        if len(selected) > batch_size:
+            selected = random.Random(digest([group["case_id"], selected])).sample(selected, batch_size)
         tasks.append({"case_id": group["case_id"], "gt_case_title": group["records"][0]["gt_case_title"],
                       "records": selected})
     save(out / "02_keyword_tasks.json", tasks)
-    keyword_results = parallel("keywords", tasks, model, args.concurrency, out / "03_keyword_results.json")
-    describe_tasks = []
+    return tasks
+
+
+def _description_tasks(tasks, keyword_results, groups, out):
+    describe_tasks, rejected = [], []
     for task, response in zip(tasks, keyword_results):
         if response["status"] != "success":
+            rejected.append({"case_id": task["case_id"], "stage": "keywords", "reason": "keyword_task_failed"})
+            continue
+        if not response["result"]["keywords"]:
+            rejected.append({"case_id": task["case_id"], "stage": "keywords", "reason": "no_keyword"})
             continue
         for item in response["result"]["keywords"]:
             row = groups[task["case_id"]][0]
@@ -397,34 +397,31 @@ def run(args, llm):
                                    "reason": item["reason"], "gt_case_title": row["gt_case_title"],
                                    "gt_case_content": row["gt_case_content"]})
     save(out / "03_description_tasks.json", describe_tasks)
-    research_results = {}
-    research_config = getattr(args, 'research', {})
-    if research_config.get('enabled'):
-        if __package__:
-            from .research import enrich
-        else:
-            from research import enrich
-        if __package__:
-            from .embedding import embed_texts
-        else:
-            from embedding import embed_texts
-        from threading import Lock
-        embedding_lock = Lock()
-        def research_embed(texts):
-            # Batch concurrency is shared across all active research keywords.
-            with embedding_lock:
-                vectors, failures = embed_texts(texts, args, save, read_json, digest,
-                                               namespace='research_embedding')
-            if failures or any(t not in vectors for t in texts):
-                raise ValueError('research candidate embedding failed')
-            return vectors
-        research_results = enrich(describe_tasks, groups, model, research_config, canonical, save, out,
-                                  embed=research_embed)
+    return describe_tasks, rejected
+
+
+def _research_keywords(tasks, groups, model, args, out):
+    if not args.research.get("enabled"):
+        return {}
+    embedding_lock = Lock()
+
+    def research_embed(texts):
+        with embedding_lock:
+            vectors, failures = embed_texts(texts, args, save, read_json, digest,
+                                            namespace="research_embedding")
+        if failures or any(word not in vectors for word in texts):
+            raise ValueError("research candidate embedding failed")
+        return vectors
+
+    return enrich(tasks, groups, model, args.research, canonical, save, out, embed=research_embed)
+
+
+def _describe_keywords(describe_tasks, research_results, execute, out):
     # Research succeeds once per normalized keyword; others use the ordinary GT definition.
     ordinary = [task for task in describe_tasks
                 if research_results.get(canonical(task['keyword']), {}).get('status') != 'success']
-    ordinary_results = parallel('describe', ordinary, model, args.concurrency, out / '03_ordinary_description_results.json')
-    by_task = {id(task): response for task, response in zip(ordinary, ordinary_results)}
+    ordinary_results = execute('describe', ordinary, output=out / '03_ordinary_description_results.json')
+    fallback = iter(ordinary_results)
     description_results = []
     for task in describe_tasks:
         researched = research_results.get(canonical(task['keyword']))
@@ -432,26 +429,31 @@ def run(args, llm):
             description_results.append({'status': 'success', 'result': {'desc': researched['result']['desc']},
                                         'description_method': 'research'})
         else:
-            description_results.append(by_task[id(task)])
+            description_results.append(next(fallback))
     save(out / '03_description_results.json', description_results)
     relations = [r for response in research_results.values() if response['status'] == 'success'
                  for r in response['result']['relations']]
     save(out / '03_keyword_relations.json', relations)
+    return description_results, relations
+
+
+def _cluster_keywords(describe_tasks, description_results, groups, rejected, out):
     clusters = {}
-    rejected = []
     for task, response in zip(describe_tasks, description_results):
         if response["status"] != "success":
+            rejected.append({"case_id": task["case_id"], "keyword": task["keyword"],
+                             "stage": "describe", "reason": "description_task_failed"})
             continue
-        item = {"keyword": task["keyword"], "reason": task["reason"], "desc": response["result"]["desc"]}
-        keyword = text(item["keyword"])
+        keyword = text(task["keyword"])
+        description = response["result"]["desc"]
         # Model wording may differ from the title; associate the whole GT group.
         matching = groups[task["case_id"]]
         key = canonical(keyword)
         cluster = clusters.setdefault(key, {"keyword": keyword, "records": {}, "descriptions": [], "keyword_evidence": []})
-        if item["desc"] not in cluster["descriptions"]:
-            cluster["descriptions"].append(item["desc"])
-        cluster["keyword_evidence"].append({"case_id": task["case_id"], "desc": item["desc"],
-                                            "dialogue_count": len(matching), "reason": item["reason"]})
+        if description not in cluster["descriptions"]:
+            cluster["descriptions"].append(description)
+        cluster["keyword_evidence"].append({"case_id": task["case_id"], "desc": description,
+                                            "dialogue_count": len(matching), "reason": task["reason"]})
         for row in matching:
             cluster["records"][row["id"]] = row
     ordered = []
@@ -472,21 +474,24 @@ def run(args, llm):
     ordered.sort(key=lambda c: (-c["count"], canonical(c["keyword"])))
     save(out / "04_keyword_clusters.json", ordered)
     save(out / "rejected_keywords.json", rejected)
+    return ordered
+
+
+def _merge_clusters(ordered, relations, args, execute, out):
     precluster_config = {"method": "embedding", "similarity_threshold": args.precluster_similarity_threshold}
-    args.output_dir = Path(args.output_dir)
     candidate_groups, edges, embedding_failures = precluster(ordered, args, save, read_json, digest)
     save(out / "04_merge_candidates.json", {"configuration": precluster_config, "groups": candidate_groups, "edges": edges})
     merge_tasks = [{"keywords": words} for words in candidate_groups]
-    merged_results = parallel("merge", merge_tasks, model, args.concurrency, out / "04_merge_results.json")
+    merged_results = execute("merge", merge_tasks, output=out / "04_merge_results.json")
     merged = fuse(ordered, merge_tasks, merged_results, digest)
     save(out / "04_merged_keyword_clusters.json", merged)
-    if research_config.get('enabled'):
-        if __package__:
-            from .research import expand
-        else:
-            from research import expand
+    if args.research.get("enabled"):
         merged = expand(merged, relations, canonical, digest)
-        save(out / '04_relation_clusters.json', merged)
+        save(out / "04_relation_clusters.json", merged)
+    return merged, merged_results, precluster_config, embedding_failures
+
+
+def _eligible_clusters(merged, args, out):
     eligible = [c for c in merged if c["count"] > args.min_cluster_size]
     low_frequency = [{**c, "discard_reason": f"count <= min_cluster_size ({args.min_cluster_size}) after merge"}
                      for c in merged if c["count"] <= args.min_cluster_size]
@@ -494,8 +499,16 @@ def run(args, llm):
     save(out / "04_eligible_keyword_clusters.json", eligible)
     print(f"[cluster-size after merge] total={len(merged)} retained={len(eligible)} "
           f"discarded={len(low_frequency)} threshold={args.min_cluster_size}", file=sys.stderr)
-    filters = parallel("filter", [{"keyword": c["keyword"], "desc": c["desc"], "aliases": c["aliases"], "concepts": c["concepts"], **{k: c[k] for k in ("relations", "relation_members") if k in c}, "existing_knowledge": knowledge} for c in eligible],
-                       model, args.concurrency, out / "05_filter_results.json")
+    return eligible, len(low_frequency)
+
+
+def _cluster_prompt_fields(cluster):
+    return {name: cluster[name] for name in CLUSTER_FIELDS if name in cluster}
+
+
+def _filter_clusters(eligible, knowledge, execute, out):
+    tasks = [{**_cluster_prompt_fields(cluster), "existing_knowledge": knowledge} for cluster in eligible]
+    filters = execute("filter", tasks, output=out / "05_filter_results.json")
     kept, excluded, unresolved = [], [], []
     for cluster, response in zip(eligible, filters):
         if response["status"] != "success":
@@ -507,54 +520,109 @@ def run(args, llm):
     save(out / "06_retained_clusters.json", kept)
     save(out / "covered_clusters.json", excluded)
     save(out / "filter_failed_clusters.json", unresolved)
-    extract_tasks = [{"cluster_id": c["id"], "keyword": c["keyword"], "desc": c["desc"], "aliases": c["aliases"], "concepts": c["concepts"],
-                      **{k: c[k] for k in ("relations", "relation_members") if k in c}, "examples": diverse(c["records"], args.max_examples)} for c in kept]
-    extracted = parallel("extract", extract_tasks, model, args.concurrency, out / "07_extraction_results.json")
-    entries = []
-    for cluster, task, response in zip(kept, extract_tasks, extracted):
-        if response["status"] == "success":
-            result = response["result"]
-            entries.append({**result, "keyword": cluster["keyword"], "cluster_id": cluster["id"],
-                            "desc": cluster["desc"], "concepts": cluster["concepts"], "aliases": cluster["aliases"], "cluster_count": cluster["count"], "gt_case_count": cluster["gt_case_count"],
-                            **{k: cluster[k] for k in ("relations", "relation_members") if k in cluster}, "example_ids": [r["id"] for r in task["examples"]]})
-    feedback_rejected = feedback_errors = feedback_selected = feedback_skipped = 0
-    feedback = getattr(args, "feedback", {})
-    if feedback.get("enabled"):
-        if __package__:
-            from .feedback import refine
-        else:
-            from feedback import refine
+    return kept, filters, len(excluded)
+
+
+def _extract_entries(kept, max_examples, execute, out):
+    extract_tasks = [
+        {**_cluster_prompt_fields(cluster), "cluster_id": cluster["id"],
+         "examples": diverse(cluster["records"], max_examples)}
+        for cluster in kept
+    ]
+    extracted = execute("extract", extract_tasks, output=out / "07_extraction_results.json")
+    entries = [
+        {**response["result"], **_cluster_prompt_fields(cluster), "cluster_id": cluster["id"],
+         "cluster_count": cluster["count"], "gt_case_count": cluster["gt_case_count"],
+         "example_ids": [row["id"] for row in task["examples"]]}
+        for cluster, task, response in zip(kept, extract_tasks, extracted)
+        if response["status"] == "success"
+    ]
+    return entries, extracted
+
+
+def _verify_entries(entries, kept, model, args, knowledge, out):
+    settings = args.feedback
+    enabled = settings.get("enabled", False)
+    selected = skipped = rejected = model_failures = 0
+    if enabled:
         reviewer = Model(args, args.review_llm)
-        save(out / "feedback_prompt_templates.json", {k: model.templates[k] for k in ("feedback_review", "feedback_revise")})
+        save(out / "feedback_prompt_templates.json",
+             {name: model.templates[name] for name in ("feedback_review", "feedback_revise")})
         save(out / "knowledge_initial.json", entries)
-        limit = feedback.get('max_entries', 0)
-        feedback_selected = min(limit, len(entries)) if limit else len(entries)
-        feedback_skipped = len(entries) - feedback_selected
-        entries, feedback_rejected, feedback_errors = refine(
-            entries, kept, model, reviewer, feedback, knowledge, save, out)
+        limit = settings.get("max_entries", 0)
+        selected = min(limit, len(entries)) if limit else len(entries)
+        skipped = len(entries) - selected
+        entries, rejected, model_failures = refine(entries, kept, model, reviewer, settings, knowledge, save, out)
+    return entries, {
+        "feedback_enabled": enabled, "feedback_selected_count": selected,
+        "feedback_skipped_count": skipped, "feedback_rejected_count": rejected,
+        "failed_feedback_model_tasks": model_failures,
+    }
+
+
+def _write_final(entries, summary, out):
     final_dir = out / "final"
     save(final_dir / "knowledge.json", entries)
     (final_dir / "knowledge.txt").write_text("\n".join(f"{i}. {r['knowledge'].strip()}" for i, r in enumerate(entries, 1)) + "\n", encoding="utf-8")
-    failures = sum(r['status'] != 'success' or r.get('candidate_embedding_failed', False)
-                   for r in research_results.values()) + feedback_errors + embedding_failures + sum(r["status"] != "success" for r in keyword_results + description_results + merged_results + filters + extracted)
-    summary = {"created_at": datetime.now(timezone.utc).isoformat(), "input_files": paths,
-               "record_count": len(records), "input_issue_count": len(issues), "gt_cluster_count": len(groups),
-               "description_task_count": len(describe_tasks), "keyword_cluster_count": len(ordered), "covered_cluster_count": len(excluded),
-               "merge_candidate_group_count": len(merge_tasks), "merged_keyword_cluster_count": len(merged),
-               "min_cluster_size": args.min_cluster_size, "low_frequency_cluster_count": len(low_frequency),
-               "eligible_keyword_cluster_count": len(eligible),
-               "retained_cluster_count": len(kept), "knowledge_count": len(entries),
-               "feedback_selected_count": feedback_selected, "feedback_skipped_count": feedback_skipped,
-               "failed_model_tasks": failures, "feedback_rejected_count": feedback_rejected, "feedback_enabled": bool(feedback.get("enabled")), "partial": bool(failures or issues or feedback_rejected),
-               "concurrency": args.concurrency, "max_examples": args.max_examples,
-               "precluster": precluster_config, "failed_embedding_batches": embedding_failures,
-               "llm": model.identity}
     save(out / "summary.json", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     prompt = build_prompt(out, DEFAULT_TEMPLATE, k=10)
     print(f"知识条目：{final_dir / 'knowledge.txt'}")
     print(f"评估提示词：{prompt}")
     return 1 if summary["partial"] else 0
+
+
+def run(args, llm):
+    args = argparse.Namespace(**{"feedback": {}, "research": {}, **vars(args)})
+    out = Path(args.output_dir)
+    args.output_dir = out
+    out.mkdir(parents=True, exist_ok=True)
+    records, issues, paths, knowledge = _load_inputs(args, out)
+    groups, gt_groups = _cluster_by_gt(records, out)
+    feedback_enabled = args.feedback.get("enabled", False)
+    required = ["feedback_review", "feedback_revise"] if feedback_enabled else []
+    if args.research.get("enabled"):
+        required.append("research")
+    model = Model(args, llm, required_prompts=required)
+    save(out / "prompt_templates.json", model.templates)
+    execute = partial(parallel, model=model, concurrency=args.concurrency)
+
+    tasks = _keyword_tasks(gt_groups, args.keyword_batch_size, out)
+    keywords = execute("keywords", tasks, output=out / "03_keyword_results.json")
+    description_tasks, rejected = _description_tasks(tasks, keywords, groups, out)
+    research = _research_keywords(description_tasks, groups, model, args, out)
+    descriptions, relations = _describe_keywords(description_tasks, research, execute, out)
+    clusters = _cluster_keywords(description_tasks, descriptions, groups, rejected, out)
+    merged, merges, precluster_config, embedding_failures = _merge_clusters(clusters, relations, args, execute, out)
+    eligible, low_frequency_count = _eligible_clusters(merged, args, out)
+    kept, filters, covered_count = _filter_clusters(eligible, knowledge, execute, out)
+    entries, extractions = _extract_entries(kept, args.max_examples, execute, out)
+    entries, feedback_summary = _verify_entries(entries, kept, model, args, knowledge, out)
+
+    model_failures = sum(result["status"] != "success"
+                         for batch in (keywords, descriptions, merges, filters, extractions)
+                         for result in batch)
+    model_failures += sum(round_["status"] != "success" for result in research.values()
+                          for round_ in result["rounds"])
+    research_failures = sum(result["status"] != "success" for result in research.values())
+    candidate_failures = sum(result["candidate_embedding_failed"] for result in research.values())
+    summary = {
+        "created_at": datetime.now(timezone.utc).isoformat(), "input_files": paths,
+        "record_count": len(records), "input_issue_count": len(issues), "gt_cluster_count": len(groups),
+        "description_task_count": len(description_tasks), "keyword_cluster_count": len(clusters),
+        "merge_candidate_group_count": len(merges), "merged_keyword_cluster_count": len(merged),
+        "min_cluster_size": args.min_cluster_size, "low_frequency_cluster_count": low_frequency_count,
+        "eligible_keyword_cluster_count": len(eligible), "covered_cluster_count": covered_count,
+        "retained_cluster_count": len(kept), "knowledge_count": len(entries),
+        "failed_model_tasks": model_failures + feedback_summary["failed_feedback_model_tasks"],
+        "failed_research_tasks": research_failures, "research_candidate_embedding_failure_count": candidate_failures,
+        "failed_embedding_batches": embedding_failures, **feedback_summary,
+        "partial": bool(model_failures or issues or research_failures or candidate_failures
+                        or embedding_failures or feedback_summary["feedback_rejected_count"]),
+        "concurrency": args.concurrency, "max_examples": args.max_examples,
+        "precluster": precluster_config, "llm": model.identity,
+    }
+    return _write_final(entries, summary, out)
 
 
 def main(argv=None):
@@ -564,7 +632,7 @@ def main(argv=None):
     parser.add_argument("--feedback-knowledge-file", help="反馈验证时使用的已有知识文本")
     parser.add_argument("--feedback-max-entries", type=int, help="仅对排名前 N 条知识执行反馈验证，0 表示全部")
     parser.add_argument("--knowledge", help="只包含已有知识条目的独立文本文件，可为空")
-    parser.add_argument("--prompts-file", help="包含四个阶段提示词的 Markdown 文件")
+    parser.add_argument("--prompts-file", help="阶段提示词 Markdown 文件，含关键词、描述、融合、过滤、抽取及启用的反馈评审、修改和调研阶段")
     parser.add_argument("--cases", help="案例映射 JSON，按 GT ID 读取 case_name 和 text 正文")
     parser.add_argument("--dialogues", help="可选的原始对话 JSON，按 call_sno 补齐对话")
     parser.add_argument("--output-dir")
@@ -583,146 +651,7 @@ def main(argv=None):
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=None, help="复用相同输入/提示词/模型配置的成功调用，重试失败调用")
     args = parser.parse_args(argv)
     try:
-        config = read_json(args.config)
-        if not isinstance(config, dict):
-            raise ValueError("配置文件必须是 JSON 对象")
-        settings = config.get("extract_knowledge", {})
-        if not isinstance(settings, dict):
-            raise ValueError("extract_knowledge 配置节必须是对象")
-        defaults = {"prompts_file": str(HERE / "prompts.md"), "knowledge": str(HERE / "existing_knowledge.txt"),
-                    "cases": None, "dialogues": None, "output_dir": None,
-                    "concurrency": 16, "timeout": 120, "retries": 2,
-                    "max_tokens": 4096, "keyword_batch_size": 10,
-                    "max_examples": 10, "min_cluster_size": 1, "resume": False,
-                    "precluster_similarity_threshold": 0.85}
-        allowed = set(defaults) | {"badcases"}
-        unknown = set(settings) - allowed
-        if unknown:
-            raise ValueError(f"未知 extract_knowledge 配置项：{', '.join(sorted(unknown))}")
-        for name, default in defaults.items():
-            if getattr(args, name) is None:
-                value = settings.get(name, default)
-                if name in {"prompts_file", "knowledge", "cases", "dialogues", "output_dir"} and value is not None:
-                    if not isinstance(value, str) or not value.strip():
-                        raise ValueError(f"{name} 必须是非空路径字符串或 null")
-                    value = str(ROOT / value) if not Path(value).is_absolute() else value
-                setattr(args, name, value)
-        if not args.badcases:
-            patterns = settings.get("badcases", [])
-            if not isinstance(patterns, list) or any(not isinstance(v, str) or not v.strip() for v in patterns):
-                raise ValueError("badcases 必须是非空路径字符串的数组")
-            args.badcases = []
-            for pattern in patterns:
-                absolute = str(ROOT / pattern) if not Path(pattern).is_absolute() else pattern
-                matches = sorted(glob.glob(absolute))
-                if not matches:
-                    raise ValueError(f"badcases 路径或通配符未匹配到文件：{pattern}")
-                args.badcases.extend(matches)
-        if not args.badcases or not args.output_dir:
-            raise ValueError("请在配置文件 extract_knowledge 中填写 badcases 和 output_dir")
-        for name in ("concurrency", "retries", "max_tokens", "keyword_batch_size", "max_examples", "min_cluster_size"):
-            if type(getattr(args, name)) is not int:
-                raise ValueError(f"{name} 必须是整数")
-        value = args.precluster_similarity_threshold
-        if type(value) not in (int, float) or not math.isfinite(value) or not -1 <= value <= 1:
-            raise ValueError("precluster_similarity_threshold 必须为 -1～1 的有限数值")
-        if args.min_cluster_size < 0:
-            raise ValueError("min_cluster_size 不能为负")
-        if not 1 <= args.max_examples <= 10:
-            raise ValueError("max_examples 必须在 1～10 之间")
-        if type(args.resume) is not bool:
-            raise ValueError("resume 必须为布尔值")
-        if type(args.timeout) not in (int, float):
-            raise ValueError("timeout 必须为数值")
-        if min(args.concurrency, args.keyword_batch_size, args.max_tokens) < 1 or args.retries < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
-            raise ValueError("并发/批大小/token/超时必须为正数，重试次数不能为负")
-        section = config.get("llm", {})
-        llm = {"base_url": args.base_url or section.get("base_url") or os.getenv("OPENAI_BASE_URL"),
-               "model_name": args.model or section.get("model_name") or os.getenv("OPENAI_MODEL"),
-               "api_key": args.api_key or section.get("api_key") or os.getenv(section.get("api_key_env") or "OPENAI_API_KEY"),
-               "temperature": section.get("temperature", 0.0)}
-        for key in ("base_url", "model_name", "api_key"):
-            if not isinstance(llm[key], str) or not llm[key].strip():
-                raise ValueError(f"缺少模型配置：{key}")
-        embedding = config.get("embedding", {})
-        if not isinstance(embedding, dict):
-            raise ValueError("embedding 必须为对象")
-        args.embedding = {
-            "base_url": embedding.get("base_url") or os.getenv("EMBEDDING_BASE_URL"),
-            "model_name": embedding.get("model_name") or os.getenv("EMBEDDING_MODEL"),
-            "api_key": embedding.get("api_key") or os.getenv(embedding.get("api_key_env") or "EMBEDDING_API_KEY") or llm["api_key"],
-            "batch_size": embedding.get("batch_size", 32), "concurrency": embedding.get("concurrency", 4),
-            "timeout": embedding.get("timeout", args.timeout), "retries": embedding.get("retries", args.retries)}
-        for name in ("base_url", "model_name", "api_key"):
-            if not isinstance(args.embedding[name], str) or not args.embedding[name].strip():
-                raise ValueError(f"缺少 embedding 配置：{name}")
-        for name in ("batch_size", "concurrency", "retries"):
-            value = args.embedding[name]
-            if type(value) is not int or value < (0 if name == "retries" else 1):
-                raise ValueError(f"embedding.{name} 数值无效")
-        value = args.embedding["timeout"]
-        if type(value) not in (int,float) or not math.isfinite(value) or value <= 0:
-            raise ValueError("embedding.timeout 必须为正有限数值")
-        research = config.get('research', {})
-        if not isinstance(research, dict) or type(research.get('enabled', False)) is not bool:
-            raise ValueError('research.enabled 必须为布尔值')
-        args.research = {'enabled': False, 'top_k': 5, 'max_searches': 3, 'min_dialogues': 10,
-                         'concurrency': 4, 'timeout': 30, **research}
-        if args.research['enabled']:
-            from query_rewrite.search import DEFAULT_RETRIEVAL_URL
-            args.research.setdefault('retrieval_url', DEFAULT_RETRIEVAL_URL)
-            if not isinstance(args.research['retrieval_url'], str) or not args.research['retrieval_url'].strip():
-                raise ValueError('research.retrieval_url 不能为空')
-            for key in ('top_k', 'max_searches', 'concurrency', 'min_dialogues'):
-                value = args.research[key]
-                if type(value) is not int or value < (0 if key == 'min_dialogues' else 1):
-                    raise ValueError(f'research.{key} 数值无效')
-            if type(args.research['timeout']) not in (int, float) or not math.isfinite(args.research['timeout']) or args.research['timeout'] <= 0:
-                raise ValueError('research.timeout 数值无效')
-        feedback = config.get("feedback", {})
-        if not isinstance(feedback, dict) or type(feedback.get("enabled", False)) is not bool:
-            raise ValueError("feedback 必须为对象，enabled 必须为布尔值")
-        review_config = config.get("review_llm", {})
-        if not isinstance(review_config, dict):
-            raise ValueError("review_llm 必须为对象")
-        args.feedback = {"enabled": False, "max_entries": 0, "max_rounds": 3, "top_k": 10, "min_recall": 1.0,
-                         "timeout": 30, "concurrency": args.concurrency, **feedback}
-        if args.feedback_max_entries is not None:
-            args.feedback['max_entries'] = args.feedback_max_entries
-        if type(args.feedback['max_entries']) is not int or args.feedback['max_entries'] < 0:
-            raise ValueError('feedback.max_entries 必须为非负整数，0 表示全部')
-        if args.feedback["enabled"]:
-            from query_rewrite.search import DEFAULT_RETRIEVAL_URL
-            from query_rewrite.evaluate import FUSION_METHODS
-            for name, override, default in (
-                ('prompt_file', args.feedback_prompt_file, str(HERE / 'eval_prompt_template.txt')),
-                ('knowledge_file', args.feedback_knowledge_file, args.knowledge)):
-                value = override or args.feedback.get(name) or default
-                path = Path(value)
-                if not override and not path.is_absolute():
-                    path = ROOT / path
-                args.feedback[name] = str(path)
-                content = path.read_text(encoding='utf-8')
-                if name == 'prompt_file' and '{knowledge}' not in content:
-                    raise ValueError('反馈提示词模板必须包含 {knowledge}')
-            if args.feedback.get('fusion_method', 'round_robin') not in FUSION_METHODS:
-                raise ValueError('feedback.fusion_method 无效')
-            args.feedback.setdefault("retrieval_url", DEFAULT_RETRIEVAL_URL)
-            for name in ("max_rounds", "top_k", "concurrency"):
-                if type(args.feedback[name]) is not int or args.feedback[name] < 1:
-                    raise ValueError(f"feedback.{name} 必须为正整数")
-            for name, lower, upper in (("min_recall", 0, 1), ("timeout", 0, float("inf"))):
-                value = args.feedback[name]
-                if type(value) not in (int, float) or not math.isfinite(value) or not lower < value <= upper:
-                    raise ValueError(f"feedback.{name} 数值无效")
-            if not isinstance(args.feedback["retrieval_url"], str) or not args.feedback["retrieval_url"].strip():
-                raise ValueError("feedback.retrieval_url 不能为空")
-            review = review_config
-            if not isinstance(review, dict):
-                raise ValueError("review_llm 必须为对象")
-            args.review_llm = {**llm, **{k: v for k, v in review.items() if k in llm and v}}
-            args.review_llm["api_key"] = review.get("api_key") or os.getenv(review.get("api_key_env") or "OPENAI_API_KEY") or llm["api_key"]
-        return run(args, llm)
+        return run(args, load_config(args))
     except KeyboardInterrupt:
         print("\n运行中断。已落盘的调用可通过 --resume 复用。", file=sys.stderr)
         return 130

@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 import re
 import sys
 import tempfile
+
+
+if __name__ == "__main__" and __spec__ is None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from workflow import read_json, render_prompt
 
 
 DEFAULT_TEMPLATE = Path(__file__).with_name("eval_prompt_template.txt")
@@ -19,14 +24,14 @@ def build_prompt(run_dir, template_file, k=None):
     template = Path(template_file).read_text(encoding="utf-8")
     if "{knowledge}" not in template:
         raise ValueError("模板中缺少 {knowledge} 占位符")
-    snapshot = json.loads((directory / "existing_knowledge.json").read_text(encoding="utf-8"))
+    snapshot = read_json(directory / "existing_knowledge.json")
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("content"), str):
         raise ValueError("existing_knowledge.json 必须包含字符串 content")
     final_dir = directory / "final"
     knowledge_file = final_dir / "knowledge.json"
     if not knowledge_file.exists():
         knowledge_file = directory / "knowledge.json"
-    entries = json.loads(knowledge_file.read_text(encoding="utf-8"))
+    entries = read_json(knowledge_file)
     if not isinstance(entries, list):
         raise ValueError("knowledge.json 必须为数组")
     items = []
@@ -40,7 +45,7 @@ def build_prompt(run_dir, template_file, k=None):
         # Keep each entry on one line without losing its text.
         items.append(" ".join(entry["knowledge"].split()))
     knowledge = "\n".join(f"{index}. {value}" for index, value in enumerate(items, 1))
-    rendered = template.replace("{knowledge}", knowledge)
+    rendered = render_prompt(template, knowledge=knowledge)
     final_dir.mkdir(parents=True, exist_ok=True)
     output = final_dir / "final_prompt.txt"
     # Validate and render completely before replacing an existing prompt.

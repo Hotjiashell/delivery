@@ -100,3 +100,20 @@ def fuse(clusters, tasks, responses, digest):
                        'count': len(records), 'gt_case_count': len({r['expected_case_id'] for r in records.values()}),
                        'keyword_evidence': evidence, 'merge_reason': group['reason']})
     return sorted(result, key=lambda c: (-c['count'], c['keyword'].casefold()))
+
+
+def diverse(records, limit):
+    """Round robin over GT cases; deterministic and never more than limit."""
+    if limit <= 0:
+        return []
+    buckets = {}
+    for row in records:
+        buckets.setdefault(row["expected_case_id"], []).append(row)
+    result = []
+    for i in range(max((len(v) for v in buckets.values()), default=0)):
+        for bucket in buckets.values():
+            if i < len(bucket):
+                result.append(bucket[i])
+                if len(result) == limit:
+                    return result
+    return result

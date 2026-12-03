@@ -45,6 +45,8 @@ python query_rewrite/collect_badcases.py \
 
 输出目录下的 `final/knowledge.json` 和 `final/knowledge.txt` 保存新知识，`final/final_prompt.txt` 结合本轮已有知识和本轮产出的前 10 条新知识。已有知识快照、运行摘要和各阶段检查点位于输出目录。生成的提示词可传给 Query 改写的 `--method custom-multi --prompt-file`。
 
+`rejected_keywords.json` 记录关键词任务失败、模型未返回关键词以及描述任务失败的案例。调研产物的 `candidate_selections` 中，`selected_candidate_keywords` 保存截至当轮累计入选的候选词。运行摘要用 `failed_model_tasks` 统计模型任务失败，用 `failed_research_tasks` 统计整体调研失败，用 `research_candidate_embedding_failure_count` 统计候选向量失败涉及的调研关键词数。
+
 单独重建提示词时，传入输出目录、含 `{knowledge}` 的模板和新知识条数。条数为 0 时只填入已有知识。
 
 ```bash
