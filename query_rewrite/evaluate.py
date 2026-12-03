@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -342,7 +343,7 @@ def load_generated_query_records(path: str | Path) -> list[GeneratedQueryRecord]
 
 
 def extract_retrieval_trace(response: Mapping[str, Any]) -> list[RetrievedCase]:
-    """Extract every numbered ``top*`` entry in numeric rank order."""
+    """Extract positive-ranked ``top*`` entries in numeric rank order."""
 
     retrieval_result = response.get("retrieval_result")
     if not isinstance(retrieval_result, Mapping):
@@ -352,7 +353,9 @@ def extract_retrieval_trace(response: Mapping[str, Any]) -> list[RetrievedCase]:
     for key, value in retrieval_result.items():
         match = TOP_KEY_PATTERN.fullmatch(str(key))
         if match and isinstance(value, Mapping):
-            numbered_cases.append((int(match.group(1)), value))
+            rank = int(match.group(1))
+            if rank > 0:
+                numbered_cases.append((rank, value))
 
     trace: list[RetrievedCase] = []
     for rank, case in sorted(numbered_cases, key=lambda item: item[0]):
@@ -384,37 +387,32 @@ def fuse_round_robin(traces: Sequence[Sequence[RetrievedCase]], top_k: int) -> l
 
     seen: set[str] = set()
     fused: list[RetrievedCase] = []
-    cursors = [0] * len(traces)
-    remaining = True
+    remaining = deque(map(iter, traces))
     while remaining and len(fused) < top_k:
-        remaining = False
-        for trace_index, trace in enumerate(traces):
-            cursor = cursors[trace_index]
-            while cursor < len(trace):
-                case = trace[cursor]
-                cursor += 1
-                if case.case_id in seen:
-                    continue
-                seen.add(case.case_id)
-                fused.append(case)
-                remaining = True
-                break
-            cursors[trace_index] = cursor
-            if len(fused) >= top_k:
-                break
-    return [replace(case, rank=index + 1) for index, case in enumerate(fused[:top_k])]
+        trace = remaining.popleft()
+        for case in trace:
+            if case.case_id in seen:
+                continue
+            seen.add(case.case_id)
+            fused.append(replace(case, rank=len(fused) + 1))
+            remaining.append(trace)
+            break
+    return fused
 
 
 def fuse_by_score(traces: Sequence[Sequence[RetrievedCase]], top_k: int) -> list[RetrievedCase]:
     """Deduplicate by case_id keeping the highest score, then sort by score descending."""
 
+    def score(case: RetrievedCase) -> float:
+        return case.score if case.score is not None else -math.inf
+
     best: dict[str, RetrievedCase] = {}
     for trace in traces:
         for case in trace:
             current = best.get(case.case_id)
-            if current is None or (case.score or float("-inf")) > (current.score or float("-inf")):
+            if current is None or score(case) > score(current):
                 best[case.case_id] = case
-    ordered = sorted(best.values(), key=lambda case: case.score if case.score is not None else float("-inf"), reverse=True)
+    ordered = sorted(best.values(), key=score, reverse=True)
     return [replace(case, rank=index + 1) for index, case in enumerate(ordered[:top_k])]
 
 
@@ -512,7 +510,7 @@ class RetrievalEvaluator:
             record.update({
                 "per_query_traces": [[asdict(case) for case in per_query] for per_query in traces],
                 "union_matched_rank": union_rank,
-                "union_top_k": {str(k): union_rank is not None and union_rank <= k
+                "union_top_k": {str(k): is_rank_hit(union_rank, k)
                                 for k in sorted({*METRIC_CUTOFFS, self._top_k})},
             })
             gt_case_title = next(
@@ -580,7 +578,16 @@ class Evaluator:
         return self._retrieval_evaluator.evaluate(generated_queries, concurrency=concurrency)
 
 
-def calculate_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def is_rank_hit(rank: Any, cutoff: int) -> bool:
+    return type(rank) is int and 1 <= rank <= cutoff
+
+
+def calculate_metrics(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    rank_field: str = "matched_rank",
+    cutoffs: Sequence[int] = METRIC_CUTOFFS,
+) -> dict[str, Any]:
     """Calculate Recall@K using every query-artifact record as the denominator."""
 
     total = len(records)
@@ -590,11 +597,9 @@ def calculate_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "successful_samples": successful,
         "failed_samples": total - successful,
     }
-    for cutoff in METRIC_CUTOFFS:
+    for cutoff in cutoffs:
         hits = sum(
-            record.get("status") == "success"
-            and isinstance(record.get("matched_rank"), int)
-            and record["matched_rank"] <= cutoff
+            record.get("status") == "success" and is_rank_hit(record.get(rank_field), cutoff)
             for record in records
         )
         metrics[f"recall_at_{cutoff}"] = hits / total if total else 0.0
@@ -725,16 +730,9 @@ def build_retrieval_artifact(
         "metrics": calculate_metrics(records),
         "records": list(records),
     }
-    union_records = [{**record, "matched_rank": record.get("union_matched_rank")}
-                     for record in records]
-    union_metrics = calculate_metrics(union_records)
-    # Include the configured cutoff even when it is not a standard metric K.
-    hits = sum(record.get("status") == "success"
-               and type(record.get("union_matched_rank")) is int
-               and 1 <= record["union_matched_rank"] <= top_k for record in records)
-    union_metrics[f"hits_at_{top_k}"] = hits
-    union_metrics[f"recall_at_{top_k}"] = hits / len(records) if records else 0.0
-    artifact["union_top_k"] = union_metrics
+    artifact["union_top_k"] = calculate_metrics(
+        records, rank_field="union_matched_rank", cutoffs=sorted({*METRIC_CUTOFFS, top_k}),
+    )
     return artifact
 
 

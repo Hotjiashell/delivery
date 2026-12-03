@@ -29,7 +29,13 @@ if __name__ == "__main__" and __spec__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from workflow import read_json
-from query_rewrite.evaluate import QUERY_ARTIFACT_TYPE, RETRIEVAL_ARTIFACT_TYPE, write_json_atomically, calculate_annotated_metrics
+from query_rewrite.evaluate import (
+    QUERY_ARTIFACT_TYPE,
+    RETRIEVAL_ARTIFACT_TYPE,
+    calculate_annotated_metrics,
+    is_rank_hit,
+    write_json_atomically,
+)
 
 
 DEFAULT_CUTOFF = 10
@@ -118,9 +124,7 @@ def _is_miss(record: Mapping[str, Any], cutoff: int) -> bool:
 
     if record.get("status") != "success":
         return False
-    rank = record.get("matched_rank")
-    hit = isinstance(rank, int) and not isinstance(rank, bool) and 1 <= rank <= cutoff
-    return not hit
+    return not is_rank_hit(record.get("matched_rank"), cutoff)
 
 
 def _normalise_trace(raw_trace: Any) -> list[dict[str, Any]]:
