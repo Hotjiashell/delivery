@@ -1,6 +1,9 @@
 """Retrieval and quality gates for extracted knowledge; IDs stay in local traces."""
+from functools import partial
+import json
 from pathlib import Path
 import sys
+from tempfile import mkdtemp
 
 from extract_knowledge.clustering import diverse
 from workflow import run_batch
@@ -163,19 +166,32 @@ def refine(entries, clusters, model, reviewer, settings, existing, save, out, re
     retriever = CallableRetriever() if retrieve is not None else SearchRetriever(settings["retrieval_url"], settings["timeout"])
     evaluator = RetrievalEvaluator(retriever, fusion_method=fusion, top_k=settings["top_k"], parallel_queries=False)
     lookup = {cluster["id"]: cluster for cluster in clusters}
-    accepted, rejected, histories = [], [], []
-
-    def checkpoint(history):
-        save(out / "08_feedback_results.json", [*histories, history])
-
-    for index, entry in enumerate(selected, 1):
-        cluster = lookup[entry["cluster_id"]]
-        stage = f'feedback {index}/{len(selected)} {cluster["keyword"]!r}'
-        result, history = _refine_entry(entry, cluster, model, reviewer, evaluator,
-                                        settings, existing, checkpoint, stage)
-        histories.append(history)
-        (accepted if result["validation"]["passed"] else rejected).append(result)
-        print(f"[{stage}] passed={result['validation']['passed']}", file=sys.stderr, flush=True)
-    save(out / "08_feedback_results.json", histories)
+    accepted, rejected = [], []
+    failed_tasks = 0
+    progress_dir = Path(mkdtemp(prefix="feedback-progress-", dir=out))
+    completed_path = progress_dir / "completed.json"
+    current_path = progress_dir / "current.json"
+    checkpoint = partial(save, current_path)
+    completed_path.touch(mode=0o600)
+    with completed_path.open("w", encoding="utf-8") as stream:
+        # Leave a readable JSON array between entries. Each append replaces its closing bracket.
+        stream.write("[]\n")
+        stream.seek(1)
+        for index, entry in enumerate(selected, 1):
+            cluster = lookup[entry["cluster_id"]]
+            stage = f'feedback {index}/{len(selected)} {cluster["keyword"]!r}'
+            result, history = _refine_entry(entry, cluster, model, reviewer, evaluator,
+                                            settings, existing, checkpoint, stage)
+            stream.write("\n" if index == 1 else ",\n")
+            json.dump(history, stream, ensure_ascii=False, indent=2)
+            next_entry = stream.tell()
+            stream.write("\n]\n")
+            stream.seek(next_entry)
+            current_path.unlink(missing_ok=True)
+            failed_tasks += _failed_model_tasks(history)
+            (accepted if result["validation"]["passed"] else rejected).append(result)
+            print(f"[{stage}] passed={result['validation']['passed']}", file=sys.stderr, flush=True)
+    completed_path.replace(out / "08_feedback_results.json")
+    progress_dir.rmdir()
     save(out / "feedback_rejected_knowledge.json", rejected)
-    return accepted + skipped, len(rejected), sum(map(_failed_model_tasks, histories))
+    return accepted + skipped, len(rejected), failed_tasks

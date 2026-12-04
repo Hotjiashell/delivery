@@ -33,3 +33,5 @@ python evaluate.py retrieve
 # 一次性运行
 python evaluate.py all --method custom-multi --prompt-file prompts/konwledge_multi_query.txt
 ```
+
+`retrieve --retry-errors RESULT_JSON` 只重试检索失败或部分成功的样本。检索地址、融合方式和 `top_k` 须与已有结果一致，可调整超时和并发。

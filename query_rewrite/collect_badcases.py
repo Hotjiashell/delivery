@@ -32,8 +32,9 @@ from workflow import read_json
 from query_rewrite.evaluate import (
     QUERY_ARTIFACT_TYPE,
     RETRIEVAL_ARTIFACT_TYPE,
-    calculate_annotated_metrics,
+    align_annotated_records,
     is_rank_hit,
+    normalise_queries,
     write_json_atomically,
 )
 
@@ -70,21 +71,14 @@ def _load_query_records(
     if not isinstance(source_query_path, str) or not source_query_path.strip():
         return {}
 
-    result_path = Path(results_path)
     source = Path(source_query_path)
-    candidates = [source] if source.is_absolute() else [source, result_path.parent / source]
-    query_path = next((candidate for candidate in candidates if candidate.is_file()), None)
-    if query_path is None:
-        return {}
-    try:
-        query_payload = read_json(query_path)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(query_payload, Mapping) or query_payload.get("artifact_type") != QUERY_ARTIFACT_TYPE:
-        return {}
-    raw_records = query_payload.get("records")
-    if not isinstance(raw_records, list):
-        return {}
+    if source.is_absolute():
+        candidates = [source]
+    else:
+        # Legacy paths were relative to the evaluator's working directory.
+        # Try the report's ancestors as well when collecting from another directory.
+        candidates = [source, *(parent / source for parent in Path(results_path).resolve().parents)]
+    raw_records = _read_referenced_queries(candidates)
 
     records: dict[int, Mapping[str, Any]] = {}
     for position, item in enumerate(raw_records):
@@ -97,11 +91,17 @@ def _load_query_records(
     return records
 
 
-def _normalise_queries(raw_queries: Any) -> list[str] | None:
-    if not isinstance(raw_queries, list):
-        return None
-    queries = [value.strip() for value in raw_queries if isinstance(value, str) and value.strip()]
-    return queries or None
+def _read_referenced_queries(paths: Sequence[Path]) -> list[Any]:
+    for path in paths:
+        try:
+            payload = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if isinstance(payload, Mapping) and payload.get("artifact_type") == QUERY_ARTIFACT_TYPE:
+            records = payload.get("records")
+            if isinstance(records, list):
+                return records
+    return []
 
 
 def load_case_summary(path: str | Path) -> Mapping[str, Any]:
@@ -177,80 +177,21 @@ def collect_badcases(
         raise ValueError("cutoff must be greater than zero")
     result_payload = _load_result_artifact(results_path)
     case_summary = load_case_summary(case_summary_path)
-    query_records = _load_query_records(result_payload, results_path)
 
-    samples = None
-    excluded = 0
+    records = result_payload["records"]
+    eligible = records
     if retrievable_only:
         if dataset_path is None:
             raise ValueError("--retrievable-only requires --dataset")
-        try:
-            samples = read_json(dataset_path)
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"could not load annotated dataset: {exc}") from exc
-        metrics = calculate_annotated_metrics(result_payload["records"], samples)
-        excluded = metrics["coverage"]["excluded_can_retrieve_false"]
-
-    badcases: list[dict[str, Any]] = []
-    for position, record in enumerate(result_payload["records"]):
-        if not isinstance(record, Mapping):
-            raise ValueError(f"record {position} in {results_path} must be a JSON object")
-        if samples is not None and not samples[record["sample_index"]]["can_retrieve"]:
-            continue
-        if not _is_miss(record, cutoff):
-            continue
-
-        expected_case_id = record.get("expected_case_id")
-        sample_index = record.get("sample_index")
-        source_record = (
-            query_records.get(sample_index)
-            if isinstance(sample_index, int) and not isinstance(sample_index, bool)
-            else None
-        )
-        query = record.get("query") if isinstance(record.get("query"), str) else None
-        queries = _normalise_queries(record.get("queries"))
-        if source_record is not None:
-            if query is None and isinstance(source_record.get("query"), str):
-                query = source_record["query"]
-            if queries is None:
-                queries = _normalise_queries(source_record.get("queries"))
-        gt_case_title, gt_case_found = _lookup_case_name(case_summary, expected_case_id)
-        badcases.append(
-            {
-                "sample_index": record.get("sample_index"),
-                "call_sno": record.get("call_sno"),
-                "chat_content": record.get("chat_content"),
-                "expected_case_id": expected_case_id,
-                "query": query,
-                "queries": queries,
-                "matched_rank": record.get("matched_rank"),
-                "retrieval_trace": _normalise_trace(record.get("retrieval_trace")),
-                "per_query_traces": [_normalise_trace(trace) for trace in (record.get("per_query_traces") or [])],
-                "gt_case_title": gt_case_title,
-                "gt_case_found": gt_case_found,
-            }
-        )
-
-    gt_cases: dict[str | None, dict[str, Any]] = {}
-    for badcase in badcases:
-        raw_case_id = badcase["expected_case_id"]
-        case_id = str(raw_case_id) if raw_case_id is not None else None
-        if case_id not in gt_cases:
-            gt_cases[case_id] = {
-                "gt_case_id": case_id,
-                "gt_case_title": badcase["gt_case_title"],
-                "frequency": 0,
-                "conversations": [],
-            }
-        group = gt_cases[case_id]
-        group["frequency"] += 1
-        group["conversations"].append(
-            {
-                "sample_index": badcase["sample_index"],
-                "call_sno": badcase["call_sno"],
-                "chat_content": badcase["chat_content"],
-            }
-        )
+        samples = read_json(dataset_path, "annotated dataset")
+        eligible = [record for record, sample, _, _ in align_annotated_records(records, samples)
+                    if sample["can_retrieve"]]
+    misses = list(_missed_records(eligible, results_path, cutoff))
+    query_records = {}
+    if any(not isinstance(record.get("query"), str) or normalise_queries(record.get("queries")) is None
+           for record in misses):
+        query_records = _load_query_records(result_payload, results_path)
+    badcases = [_build_badcase(record, case_summary, query_records) for record in misses]
 
     return {
         "schema_version": 1,
@@ -265,15 +206,68 @@ def collect_badcases(
         },
         "summary": {
             "cutoff": cutoff,
-            "total_records": len(result_payload["records"]),
-            "excluded_can_retrieve_false": excluded,
-            "selected_records": len(result_payload["records"]) - excluded,
+            "total_records": len(records),
+            "excluded_can_retrieve_false": len(records) - len(eligible),
+            "selected_records": len(eligible),
             "badcase_count": len(badcases),
             "unresolved_gt_case_count": sum(not item["gt_case_found"] for item in badcases),
         },
         "records": badcases,
-        "gt_case_frequency": sorted(gt_cases.values(), key=lambda item: -item["frequency"]),
+        "gt_case_frequency": _case_frequency(badcases),
     }
+
+
+def _missed_records(records, results_path, cutoff):
+    for position, record in enumerate(records):
+        if not isinstance(record, Mapping):
+            raise ValueError(f"record {position} in {results_path} must be a JSON object")
+        if _is_miss(record, cutoff):
+            yield record
+
+
+def _build_badcase(record, case_summary, query_records):
+    sample_index = record.get("sample_index")
+    expected_case_id = record.get("expected_case_id")
+    query = record.get("query")
+    query = query if isinstance(query, str) else None
+    queries = normalise_queries(record.get("queries"))
+    source = query_records.get(sample_index, {}) if type(sample_index) is int else {}
+    # Position alone can match a different dataset when resolving a legacy path.
+    if all(record.get(key) is None or source.get(key) in (None, record[key])
+           for key in ("expected_case_id", "call_sno", "query")):
+        if query is None and isinstance(source.get("query"), str):
+            query = source["query"]
+        if queries is None:
+            queries = normalise_queries(source.get("queries"))
+    title, found = _lookup_case_name(case_summary, expected_case_id)
+    per_query = record.get("per_query_traces")
+    return {
+        "sample_index": sample_index,
+        "call_sno": record.get("call_sno"),
+        "chat_content": record.get("chat_content"),
+        "expected_case_id": expected_case_id,
+        "query": query,
+        "queries": queries,
+        "matched_rank": record.get("matched_rank"),
+        "retrieval_trace": _normalise_trace(record.get("retrieval_trace")),
+        "per_query_traces": [_normalise_trace(trace) for trace in per_query] if isinstance(per_query, list) else [],
+        "gt_case_title": title,
+        "gt_case_found": found,
+    }
+
+
+def _case_frequency(badcases):
+    gt_cases = {}
+    for badcase in badcases:
+        raw_case_id = badcase["expected_case_id"]
+        case_id = str(raw_case_id) if raw_case_id is not None else None
+        group = gt_cases.setdefault(case_id, {
+            "gt_case_id": case_id, "gt_case_title": badcase["gt_case_title"],
+            "frequency": 0, "conversations": [],
+        })
+        group["frequency"] += 1
+        group["conversations"].append({key: badcase[key] for key in ("sample_index", "call_sno", "chat_content")})
+    return sorted(gt_cases.values(), key=lambda item: -item["frequency"])
 
 
 def _build_parser() -> argparse.ArgumentParser:

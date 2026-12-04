@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future
+from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from threading import Lock
@@ -56,12 +58,40 @@ def text(value):
     return value.strip() if isinstance(value, str) else ""
 
 
+def _parse_badcase(raw, cases, dialogues):
+    if not isinstance(raw, dict):
+        raise ValueError("记录必须是对象")
+    case_id = str(raw.get("expected_case_id") or "").strip()
+    call_sno = raw.get("call_sno")
+    dialogue = text(raw.get("chat_content")) or dialogues.get(str(call_sno), "")
+    case = cases.get(case_id)
+    case = case if isinstance(case, dict) else {}
+    title = text(raw.get("gt_case_title")) or text(case.get("case_name"))
+    content = text(case.get("text")) or text(raw.get("gt_case_content"))
+    if not content:
+        raise ValueError("缺少 GT 案例正文，请配置 cases 文件（case_id -> {case_name, text}）")
+    if not case_id or not dialogue or not title:
+        raise ValueError("缺少 GT ID、对话或 GT 标题；可用 --cases / --dialogues 补齐")
+    queries = [text(raw.get("query"))]
+    raw_queries = raw.get("queries")
+    if isinstance(raw_queries, list):
+        queries.extend(map(text, raw_queries))
+    return {
+        "id": digest([case_id, dialogue]), "call_sno": call_sno, "expected_case_id": case_id,
+        "gt_case_title": title, "gt_case_content": content, "chat_content": dialogue,
+        "queries": list(dict.fromkeys(query for query in queries if query)),
+    }
+
+
 def load_records(paths, cases=None, dialogues=None):
-    records, issues, seen = [], [], {}
+    cases = cases if isinstance(cases, dict) else {}
+    dialogues = dialogues if isinstance(dialogues, dict) else {}
+    issues, seen = [], {}
     for path in paths:
         try:
             payload = read_json(path)
-            if not isinstance(payload, dict) or payload.get("artifact_type") != "badcase_report" or not isinstance(payload.get("records"), list):
+            if (not isinstance(payload, dict) or payload.get("artifact_type") != "badcase_report"
+                    or not isinstance(payload.get("records"), list)):
                 raise ValueError("需要 collect_badcases.py 生成的 badcase_report / records")
         except (OSError, ValueError) as exc:
             issues.append({"source": str(path), "error": str(exc)})
@@ -69,60 +99,55 @@ def load_records(paths, cases=None, dialogues=None):
         for index, raw in enumerate(payload["records"]):
             source = {"file": str(path), "record_index": index}
             try:
-                if not isinstance(raw, dict):
-                    raise ValueError("记录必须是对象")
-                case_id = str(raw.get("expected_case_id") or "").strip()
-                dialogue = text(raw.get("chat_content"))
-                if not dialogue and dialogues:
-                    dialogue = dialogues.get(str(raw.get("call_sno")), "")
-                title = text(raw.get("gt_case_title"))
-                if not title and cases:
-                    entry = cases.get(case_id, {})
-                    title = text(entry.get("case_name")) if isinstance(entry, dict) else ""
-                entry = cases.get(case_id, {}) if isinstance(cases, dict) else {}
-                content = text(entry.get("text")) if isinstance(entry, dict) else ""
-                content = content or text(raw.get("gt_case_content"))
-                if not content:
-                    raise ValueError("缺少 GT 案例正文，请配置 cases 文件（case_id -> {case_name, text}）")
-                if not case_id or not dialogue or not title:
-                    raise ValueError("缺少 GT ID、对话或 GT 标题；可用 --cases / --dialogues 补齐")
-                raw_queries = raw.get("queries")
-                queries = [text(raw.get("query"))]
-                if isinstance(raw_queries, list):
-                    queries.extend(map(text, raw_queries))
-                queries = list(dict.fromkeys(q for q in queries if q))
-                # Same dialogue from multiple evaluation runs is counted once;
-                # all queries and provenance remain available.
-                key = digest([case_id, dialogue])
-                if key in seen:
-                    old = seen[key]
-                    old["sources"].append(source)
-                    old["queries"] = list(dict.fromkeys(old["queries"] + queries))
-                    continue
-                row = {"id": key, "call_sno": raw.get("call_sno"), "expected_case_id": case_id,
-                       "gt_case_title": title, "gt_case_content": content, "chat_content": dialogue, "queries": queries, "sources": [source]}
-                seen[key] = row
-                records.append(row)
+                row = _parse_badcase(raw, cases, dialogues)
             except (ValueError, TypeError) as exc:
                 issues.append({**source, "error": str(exc)})
-    return records, issues
+                continue
+            # Keep a single row per dialogue and GT case, with all source runs and queries.
+            previous = seen.get(row["id"])
+            if previous is None:
+                seen[row["id"]] = {**row, "sources": [source]}
+            else:
+                previous["sources"].append(source)
+                previous["queries"] = list(dict.fromkeys(previous["queries"] + row["queries"]))
+    return list(seen.values()), issues
+
+
+def _validate_research(obj):
+    if obj.get("action") == "search":
+        if not text(obj.get("query")):
+            raise ValueError("research search 需要 query")
+    elif obj.get("action") == "summarize":
+        if not text(obj.get("desc")) or not isinstance(obj.get("relations"), list):
+            raise ValueError("research summarize 需要 desc 和 relations")
+        for r in obj['relations']:
+            if not isinstance(r, dict) or any(not text(r.get(k)) for k in ('source', 'target', 'description')):
+                raise ValueError("关联需要 source/target/description")
+    else:
+        raise ValueError("research action 必须为 search/summarize")
+
+
+def _validate_keywords(obj):
+    items = obj.get("keywords")
+    if isinstance(items, str):
+        if not text(obj.get("reason")):
+            raise ValueError("关键词需要非空 reason")
+        return {"keywords": [{"keyword": items.strip(), "reason": obj["reason"]}] if items.strip() else []}
+    if not isinstance(items, list):
+        raise ValueError("keywords 必须为数组")
+    if len(items) > 1:
+        raise ValueError("每个 GT 案例最多抽取一个关键词")
+    for item in items:
+        if not isinstance(item, dict) or not text(item.get("keyword")) or not text(item.get("reason")):
+            raise ValueError("每个关键词必须包含非空 keyword / reason")
+    return obj
 
 
 def validate(stage, obj):
     if not isinstance(obj, dict):
         raise ValueError("模型必须输出 JSON 对象")
     if stage == "research":
-        if obj.get("action") == "search":
-            if not text(obj.get("query")):
-                raise ValueError("research search 需要 query")
-        elif obj.get("action") == "summarize":
-            if not text(obj.get("desc")) or not isinstance(obj.get("relations"), list):
-                raise ValueError("research summarize 需要 desc 和 relations")
-            for r in obj['relations']:
-                if not isinstance(r, dict) or any(not text(r.get(k)) for k in ('source', 'target', 'description')):
-                    raise ValueError("关联需要 source/target/description")
-        else:
-            raise ValueError("research action 必须为 search/summarize")
+        _validate_research(obj)
     elif stage == "feedback_query":
         queries = obj.get("queries")
         if not isinstance(queries, list) or not 1 <= len(queries) <= 3 or any(not text(q) for q in queries):
@@ -131,18 +156,7 @@ def validate(stage, obj):
         if type(obj.get("approved")) is not bool or not text(obj.get("reason")):
             raise ValueError("评审需要 approved 布尔值和非空 reason")
     elif stage == "keywords":
-        items = obj.get("keywords")
-        if isinstance(items, str):
-            if not text(obj.get("reason")):
-                raise ValueError("关键词需要非空 reason")
-            return {"keywords": [{"keyword": items.strip(), "reason": obj["reason"]}] if items.strip() else []}
-        if not isinstance(items, list):
-            raise ValueError("keywords 必须为数组")
-        if len(items) > 1:
-            raise ValueError("每个 GT 案例最多抽取一个关键词")
-        for item in items:
-            if not isinstance(item, dict) or not text(item.get("keyword")) or not text(item.get("reason")):
-                raise ValueError("每个关键词必须包含非空 keyword / reason")
+        return _validate_keywords(obj)
     elif stage == "describe":
         if not text(obj.get("desc")):
             raise ValueError("描述解释需要非空 desc")
@@ -236,6 +250,10 @@ def model_input(stage, data):
     return payload
 
 
+_inflight_calls = {}
+_inflight_lock = Lock()
+
+
 class Model:
     def __init__(self, args, llm, *, required_prompts=()):
         from openai import APIError, OpenAI
@@ -260,8 +278,30 @@ class Model:
             prompt = render_prompt(self.templates[stage], input=json.dumps(data, ensure_ascii=False))
         key = digest([stage, prompt, self.identity, self.args.max_tokens])
         path = Path(self.args.output_dir) / "calls" / stage / f"{key}.json"
+        checkpoint = path.resolve()
+        with _inflight_lock:
+            future = _inflight_calls.get(checkpoint)
+            leader = future is None
+            if leader:
+                future = _inflight_calls[checkpoint] = Future()
+        if not leader:
+            return deepcopy(future.result())
+
+        try:
+            trace = self._run_task(path, key, stage, prompt, data)
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        else:
+            future.set_result(trace)
+            return trace
+        finally:
+            with _inflight_lock:
+                del _inflight_calls[checkpoint]
+
+    def _run_task(self, path, key, stage, prompt, data):
         cached = self._read_checkpoint(path, stage, data)
-        if cached is not None:
+        if self.args.resume and cached is not None:
             return cached
         trace = {"stage": stage, "key": key, "prompt": prompt, "input": data,
                  "configuration": self.identity, "attempts": [], "status": "failed"}
@@ -270,7 +310,9 @@ class Model:
             trace["attempts"].append(detail)
             if result is not None:
                 trace.update(status="success", result=result)
-            save(path, trace)
+            # Keep the last valid checkpoint if an explicit refresh fails.
+            if result is not None or cached is None:
+                save(path, trace)
             if result is not None or detail.get("error_category") == "internal":
                 break
             if attempt < self.args.retries:
@@ -278,8 +320,6 @@ class Model:
         return trace
 
     def _read_checkpoint(self, path, stage, data):
-        if not self.args.resume or not path.exists():
-            return None
         try:
             cached = read_json(path)
             if cached["status"] == "success":

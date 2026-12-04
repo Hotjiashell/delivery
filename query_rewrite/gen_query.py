@@ -1,8 +1,7 @@
 """Query-generation contracts and prompt-based query rewriting methods.
 
 To add a query rewriting approach, implement ``QueryGenerator.generate`` and
-pass the instance to ``Evaluator``.  The evaluation and retrieval code does
-not need to change.
+pass the instance to ``QueryGenerationRunner``.
 """
 
 from __future__ import annotations

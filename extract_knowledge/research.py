@@ -112,6 +112,22 @@ class CandidateIndex:
         return {"added": added, "embedding_error": error}
 
 
+def _add_research_evidence(evidence, response, top_k):
+    """Append usable case evidence in retrieval rank order."""
+    payload = response.get('retrieval_result')
+    if not isinstance(payload, dict):
+        raise ValueError('invalid retrieval result')
+    ranked = sorted(((int(str(k)[3:]), v) for k, v in payload.items()
+                     if re.fullmatch(r'top\d+', str(k), re.I) and isinstance(v, dict)),
+                    key=lambda item: item[0])
+    for _, case in ranked[:top_k]:
+        item = {'title': str(case.get('case_title') or ''), 'content': str(case.get('content') or '')}
+        if not item['title'] or not item['content']:
+            raise ValueError('research case requires title and content')
+        if item not in evidence:
+            evidence.append(item)
+
+
 def investigate(keyword, seeds, known_keywords, model, settings, retrieve, candidates=None):
     prefix = f'[research {keyword!r}]'
     evidence = list(seeds)
@@ -131,18 +147,7 @@ def investigate(keyword, seeds, known_keywords, model, settings, retrieve, candi
                     raise ValueError('research retrieval budget exhausted')
                 print(f'{prefix} 检索 {len(queries) + 1}/{settings["max_searches"]} query={query!r}',
                       file=sys.stderr, flush=True)
-                payload = retrieve(query).get('retrieval_result')
-                if not isinstance(payload, dict):
-                    raise ValueError('invalid retrieval result')
-                ranked = sorted(((int(str(k)[3:]), v) for k, v in payload.items()
-                                 if re.fullmatch(r'top\d+', str(k), re.I) and isinstance(v, dict)),
-                                key=lambda item: item[0])
-                for _, case in ranked[:settings['top_k']]:
-                    item = {'title': str(case.get('case_title') or ''), 'content': str(case.get('content') or '')}
-                    if not item['title'] or not item['content']:
-                        raise ValueError('research case requires title and content')
-                    if item not in evidence:
-                        evidence.append(item)
+                _add_research_evidence(evidence, retrieve(query), settings['top_k'])
                 queries.append(query)
             added, selection = candidates.select(keyword, evidence, selected, vector_cache)
             selected.extend(added)

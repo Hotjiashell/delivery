@@ -23,7 +23,7 @@ from collections import deque
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 # Support both direct CLI execution and package imports.
 if __name__ == "__main__" and __spec__ is None:
@@ -292,54 +292,41 @@ def load_generated_query_records(path: str | Path) -> list[GeneratedQueryRecord]
     if not isinstance(raw_records, list):
         raise ValueError("query artifact 'records' must be a JSON array")
 
-    records: list[GeneratedQueryRecord] = []
-    for position, item in enumerate(raw_records):
-        if not isinstance(item, Mapping):
-            records.append(
-                GeneratedQueryRecord(
-                    sample_index=position,
-                    call_sno=None,
-                    expected_case_id=None,
-                    query=None,
-                    status="failed",
-                    error="InvalidQueryArtifact: record must be a JSON object",
-                    chat_content=None,
-                )
-            )
-            continue
+    return [_parse_query_record(position, item) for position, item in enumerate(raw_records)]
 
-        raw_index = item.get("sample_index")
-        sample_index = raw_index if isinstance(raw_index, int) and not isinstance(raw_index, bool) else position
-        expected_case_id = _normalise_optional_string(item.get("expected_case_id"))
-        query = item.get("query")
-        query = query.strip() if isinstance(query, str) and query.strip() else None
-        raw_queries = item.get("queries")
-        queries: list[str] | None = None
-        if isinstance(raw_queries, list):
-            cleaned = [value.strip() for value in raw_queries if isinstance(value, str) and value.strip()]
-            queries = cleaned or None
-        source_status = item.get("status")
-        source_error = _normalise_optional_string(item.get("error"))
-        errors: list[str] = []
-        if source_status != "success":
-            errors.append(source_error or "query generation did not succeed")
-        if query is None:
-            errors.append("missing or empty query")
-        if expected_case_id is None:
-            errors.append("missing expected_case_id")
-        records.append(
-            GeneratedQueryRecord(
-                sample_index=sample_index,
-                call_sno=_normalise_optional_string(item.get("call_sno")),
-                expected_case_id=expected_case_id,
-                query=query,
-                status="failed" if errors else "success",
-                error="; ".join(dict.fromkeys(errors)) or None,
-                chat_content=_normalise_optional_string(item.get("chat_content")),
-                queries=queries,
-            )
-        )
-    return records
+
+def normalise_queries(raw_queries: Any) -> list[str] | None:
+    if not isinstance(raw_queries, list):
+        return None
+    return [query.strip() for query in raw_queries if isinstance(query, str) and query.strip()] or None
+
+
+def _parse_query_record(position: int, item: Any) -> GeneratedQueryRecord:
+    if not isinstance(item, Mapping):
+        return GeneratedQueryRecord(position, None, None, None, "failed",
+                                    "InvalidQueryArtifact: record must be a JSON object")
+
+    raw_index = item.get("sample_index")
+    expected_case_id = _normalise_optional_string(item.get("expected_case_id"))
+    raw_query = item.get("query")
+    query = (raw_query.strip() or None) if isinstance(raw_query, str) else None
+    errors = []
+    if item.get("status") != "success":
+        errors.append(_normalise_optional_string(item.get("error")) or "query generation did not succeed")
+    if query is None:
+        errors.append("missing or empty query")
+    if expected_case_id is None:
+        errors.append("missing expected_case_id")
+    return GeneratedQueryRecord(
+        sample_index=raw_index if type(raw_index) is int else position,
+        call_sno=_normalise_optional_string(item.get("call_sno")),
+        expected_case_id=expected_case_id,
+        query=query,
+        status="failed" if errors else "success",
+        error="; ".join(dict.fromkeys(errors)) or None,
+        chat_content=_normalise_optional_string(item.get("chat_content")),
+        queries=normalise_queries(item.get("queries")),
+    )
 
 
 def extract_retrieval_trace(response: Mapping[str, Any]) -> list[RetrievedCase]:
@@ -373,13 +360,6 @@ def extract_retrieval_trace(response: Mapping[str, Any]) -> list[RetrievedCase]:
             )
         )
     return trace
-
-
-def _matched_rank(expected_case_id: str, trace: Sequence[RetrievedCase]) -> int | None:
-    for case in trace:
-        if case.case_id == expected_case_id:
-            return case.rank
-    return None
 
 
 def fuse_round_robin(traces: Sequence[Sequence[RetrievedCase]], top_k: int) -> list[RetrievedCase]:
@@ -443,6 +423,7 @@ class RetrievalEvaluator:
         self._retriever = retriever
         self._fusion_method = fusion_method
         self._top_k = top_k
+        self._cutoffs = sorted({*METRIC_CUTOFFS, top_k})
         self._parallel_queries = parallel_queries
 
     def _retrieve_many(self, queries: Sequence[str]) -> tuple[list[list[RetrievedCase]], list[str]]:
@@ -457,6 +438,35 @@ class RetrievalEvaluator:
         results = run_batch(queries, retrieve, len(queries) if self._parallel_queries and queries else 1)
         return ([trace for trace, _ in results if trace is not None],
                 [error for _, error in results if error is not None])
+
+    def _retrieve_traces(
+        self, query: str, queries: Sequence[str] | None,
+    ) -> tuple[list[RetrievedCase], list[list[RetrievedCase]], list[str]]:
+        if not queries or len(queries) == 1:
+            trace = extract_retrieval_trace(self._retriever.retrieve(query))
+            return trace, [trace], []
+
+        traces, errors = self._retrieve_many(queries)
+        if not traces:
+            raise RetrievalRequestError(f"all queries failed: {'; '.join(errors)}")
+        return FUSION_METHODS[self._fusion_method](traces, self._top_k), traces, errors
+
+    def _summarise_traces(
+        self, trace: Sequence[RetrievedCase], traces: Sequence[Sequence[RetrievedCase]],
+        expected_case_id: str,
+    ) -> dict[str, Any]:
+        match = next((case for case in trace if case.case_id == expected_case_id), None)
+        # The union uses per-query ranks before fusion and truncation.
+        union_rank = min((case.rank for results in traces for case in results
+                          if case.case_id == expected_case_id), default=None)
+        return {
+            "retrieval_trace": [asdict(case) for case in trace],
+            "gt_case_title": match.case_title if match else None,
+            "matched_rank": match.rank if match else None,
+            "union_matched_rank": union_rank,
+            "union_top_k": {str(k): is_rank_hit(union_rank, k) for k in self._cutoffs},
+            "per_query_traces": [[asdict(case) for case in results] for results in traces],
+        }
 
     def evaluate_query(self, query_record: GeneratedQueryRecord) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -478,7 +488,7 @@ class RetrievalEvaluator:
             "retrieval_trace": [],
             "matched_rank": None,
             "union_matched_rank": None,
-            "union_top_k": {str(k): False for k in sorted({*METRIC_CUTOFFS, self._top_k})},
+            "union_top_k": {str(k): False for k in self._cutoffs},
             "per_query_traces": [],
             "status": "failed",
             "error": query_record.error,
@@ -487,56 +497,15 @@ class RetrievalEvaluator:
             record["retrieval_error"] = "not attempted because query generation did not succeed"
             return record
 
-        queries = query_record.queries
         try:
-            if queries and len(queries) > 1:
-                traces, retrieval_errors = self._retrieve_many(queries)
-                if not traces:
-                    raise RetrievalRequestError(f"all queries failed: {'; '.join(retrieval_errors)}")
-                trace = FUSION_METHODS[self._fusion_method](traces, self._top_k)
-                retrieval_status = "partial_success" if retrieval_errors else "success"
-                retrieval_error = "; ".join(retrieval_errors) or None
-            else:
-                trace = extract_retrieval_trace(self._retriever.retrieve(query_record.query))
-                traces = [trace]
-                retrieval_status = "success"
-                retrieval_error = None
-            # Keep ranks from each original query, before fusion/truncation.
-            union_rank = min(
-                (case.rank for per_query in traces for case in per_query
-                 if case.case_id == query_record.expected_case_id),
-                default=None,
-            )
-            record.update({
-                "per_query_traces": [[asdict(case) for case in per_query] for per_query in traces],
-                "union_matched_rank": union_rank,
-                "union_top_k": {str(k): is_rank_hit(union_rank, k)
-                                for k in sorted({*METRIC_CUTOFFS, self._top_k})},
-            })
-            gt_case_title = next(
-                (case.case_title for case in trace if case.case_id == query_record.expected_case_id),
-                None,
-            )
-            record.update(
-                {
-                    "retrieval_status": retrieval_status,
-                    "retrieval_error": retrieval_error,
-                    "retrieval_trace": [asdict(case) for case in trace],
-                    "matched_rank": _matched_rank(query_record.expected_case_id, trace),
-                    "gt_case_title": gt_case_title,
-                    "status": "success",
-                    "error": None,
-                }
-            )
-        except Exception as exc:  # One retrieval failure must not stop other queries.
+            trace, traces, errors = self._retrieve_traces(query_record.query, query_record.queries)
+            record.update(self._summarise_traces(trace, traces, query_record.expected_case_id))
+        except Exception as exc:  # Isolate failures to this sample.
             error = f"{type(exc).__name__}: {exc}"
-            record.update(
-                {
-                    "retrieval_status": "failed",
-                    "retrieval_error": error,
-                    "error": error,
-                }
-            )
+            record.update(retrieval_status="failed", retrieval_error=error, error=error)
+        else:
+            record.update(retrieval_status="partial_success" if errors else "success",
+                          retrieval_error="; ".join(errors) or None, status="success", error=None)
         return record
 
     def evaluate(
@@ -550,32 +519,6 @@ class RetrievalEvaluator:
                             stage="retrieve" if progress else None,
                             succeeded=lambda record: record["status"] == "success")
         return sorted(records, key=lambda record: int(record["sample_index"])) if concurrency > 1 else records
-
-
-class Evaluator:
-    """Compatibility helper for in-process callers that want both stages.
-
-    CLI use should prefer the separate ``generate`` and ``retrieve`` commands,
-    which persist the query artifact between the two API-bound operations.
-    """
-
-    def __init__(
-        self,
-        generator: QueryGenerator,
-        retriever: Retriever,
-        *,
-        fusion_method: str = DEFAULT_FUSION_METHOD,
-        top_k: int = DEFAULT_TOP_K,
-    ) -> None:
-        self._query_runner = QueryGenerationRunner(generator)
-        self._retrieval_evaluator = RetrievalEvaluator(retriever, fusion_method=fusion_method, top_k=top_k)
-
-    def evaluate_sample(self, sample: DialogueSample) -> dict[str, Any]:
-        return self._retrieval_evaluator.evaluate_query(self._query_runner.generate_sample(sample))
-
-    def evaluate(self, samples: Sequence[DialogueSample], concurrency: int = 1) -> list[dict[str, Any]]:
-        generated_queries = self._query_runner.generate(samples, concurrency=concurrency)
-        return self._retrieval_evaluator.evaluate(generated_queries, concurrency=concurrency)
 
 
 def is_rank_hit(rank: Any, cutoff: int) -> bool:
@@ -607,18 +550,13 @@ def calculate_metrics(
     return metrics
 
 
-def calculate_annotated_metrics(
+def align_annotated_records(
     records: Sequence[Mapping[str, Any]], samples: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Rescore saved traces against annotations without calling any service.
-
-    Recall retains the existing sample-hit definition: any acceptable case in
-    top K counts once. Failed samples remain in the selected denominator.
-    """
+) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any], str, set[str]]]:
+    """Validate saved retrieval records against annotations and yield aligned rows."""
     if not isinstance(samples, list) or any(not isinstance(s, Mapping) for s in samples):
         raise ValueError("annotated dataset must be a JSON array of objects")
     seen = set()
-    original, multi, retrievable, multi_retrievable = [], [], [], []
     for record in records:
         if not isinstance(record, Mapping):
             raise ValueError("retrieval records must be objects")
@@ -638,17 +576,30 @@ def calculate_annotated_metrics(
             raise ValueError(f"sample {index}: m_caseID must be an array of nonempty case IDs")
         if type(sample.get("can_retrieve")) is not bool:
             raise ValueError(f"sample {index}: can_retrieve must be a JSON boolean")
-        accepted = {gt, *(cid.strip() for cid in ids)}
         trace = record.get("retrieval_trace")
         if not isinstance(trace, list) or any(
             not isinstance(c, Mapping) or type(c.get("rank")) is not int or c["rank"] < 1
             or not isinstance(c.get("case_id"), str) for c in trace
         ):
             raise ValueError(f"sample {index}: invalid retrieval_trace")
+        yield record, sample, gt, {gt, *(cid.strip() for cid in ids)}
+
+
+def calculate_annotated_metrics(
+    records: Sequence[Mapping[str, Any]], samples: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Rescore saved traces against annotations without calling any service.
+
+    Recall retains the existing sample-hit definition: any acceptable case in
+    top K counts once. Failed samples remain in the selected denominator.
+    """
+    original, multi, retrievable, multi_retrievable = [], [], [], []
+    for record, sample, gt, accepted in align_annotated_records(records, samples):
+        trace = record["retrieval_trace"]
         original_rank = min((c["rank"] for c in trace if c["case_id"] == gt), default=None)
         multi_rank = min((c["rank"] for c in trace if c["case_id"] in accepted), default=None)
-        original_record = {**record, "matched_rank": original_rank}
-        multi_record = {**record, "matched_rank": multi_rank}
+        original_record = {"status": record.get("status"), "matched_rank": original_rank}
+        multi_record = {"status": record.get("status"), "matched_rank": multi_rank}
         original.append(original_record)
         multi.append(multi_record)
         if sample["can_retrieve"]:
@@ -660,7 +611,7 @@ def calculate_annotated_metrics(
         "retrievable_only": calculate_metrics(retrievable),
         "multi_case_retrievable_only": calculate_metrics(multi_retrievable),
         "coverage": {"dataset_samples": len(samples), "evaluated_samples": len(records),
-                     "dataset_samples_without_results": len(samples) - len(seen),
+                     "dataset_samples_without_results": len(samples) - len(records),
                      "excluded_can_retrieve_false": len(original) - len(retrievable)},
     }
 
@@ -870,14 +821,9 @@ def resolve_retrieval_config(args: argparse.Namespace, config=None) -> Retrieval
     return RetrievalConfig(**settings)
 
 
-def parse_args(
-    argv: Sequence[str] | None = None,
-    *,
-    forced_stage: str | None = None,
-) -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run one stage of query-rewrite evaluation.")
-    if forced_stage is None:
-        parser.add_argument("stage", choices=("generate", "retrieve", "all", "metrics"), help="Stage to run")
+    parser.add_argument("stage", choices=("generate", "retrieve", "all", "metrics"), help="Stage to run")
     parser.add_argument("--dataset", help="Annotated source dataset with m_caseID and can_retrieve; required for metrics, optional for retrieve/all")
     parser.add_argument("--config", default="config.json", help="Run configuration JSON (default: config.json)")
     parser.add_argument("--input", help="Override the current stage input path")
@@ -895,7 +841,6 @@ def parse_args(
         type=int,
         help="Override query_generation.concurrency in all mode",
     )
-    parser.add_argument("--retrieval-input", help="Compatibility option. The all stage uses the newly generated query artifact.")
     parser.add_argument("--retrieval-output", help="Override retrieval.output_path in all mode")
     parser.add_argument(
         "--retrieval-concurrency",
@@ -932,8 +877,6 @@ def parse_args(
         help="Override retrieval.top_k for the retrieve stage",
     )
     args = parser.parse_args(argv)
-    if forced_stage is not None:
-        args.stage = forced_stage
     if args.retry_errors and args.stage != "retrieve":
         parser.error("--retry-errors is only supported in retrieve mode")
     if args.internal_time is not None:
@@ -981,10 +924,16 @@ def _has_retrieval_error(record: Mapping[str, Any]) -> bool:
     return status in ("failed", "partial_success") or bool(record.get("retrieval_error") and status != "skipped")
 
 
-def _load_retry_records(path, queries):
+def _load_retry_records(path, queries, config):
     previous = _load_json(path, "previous retrieval result")
     if not isinstance(previous, Mapping) or previous.get("artifact_type") != RETRIEVAL_ARTIFACT_TYPE:
         raise ValueError("--retry-errors requires a retrieval evaluation artifact")
+    previous_settings = _config_section(previous, "configuration")
+    settings = {"retrieval_url": config.url, "fusion_method": config.fusion_method, "top_k": config.top_k}
+    mismatched = [name for name, value in settings.items() if previous_settings.get(name) != value]
+    if mismatched:
+        raise ValueError(f"previous result has different or missing retrieval settings: {', '.join(mismatched)}. "
+                         "Run retrieve without --retry-errors for these settings.")
     records = previous.get("records")
     if not isinstance(records, list) or any(not isinstance(r, Mapping) for r in records):
         raise ValueError("previous retrieval records must be an array of objects")
@@ -1006,7 +955,7 @@ def _retrieve_artifact(config: RetrievalConfig, dataset=None, retry_errors=None)
     queries = load_generated_query_records(config.input_path)
     previous_records = None
     if retry_errors:
-        queries, previous_records = _load_retry_records(retry_errors, queries)
+        queries, previous_records = _load_retry_records(retry_errors, queries, config)
     records = RetrievalEvaluator(
         SearchRetriever(config.url, config.timeout),
         fusion_method=config.fusion_method,
@@ -1080,8 +1029,10 @@ def _run_all(args: argparse.Namespace) -> int:
     """Run both stages, retrieving from the freshly written query artifact."""
     config = load_config_file(args.config)
     generation_config = _all_generation_config(args, config)
-    query_artifact = _generate_artifact(generation_config)
     retrieval_config = _all_retrieval_config(args, config, generation_config.output_path)
+    if Path(generation_config.output_path).resolve() == Path(retrieval_config.output_path).resolve():
+        raise ValueError("Query output and retrieval output must use different paths (--query-output and --output).")
+    query_artifact = _generate_artifact(generation_config)
     retrieval_artifact = _retrieve_artifact(retrieval_config, args.dataset)
     _print_union_metrics(retrieval_artifact)
     if args.dataset:
@@ -1121,8 +1072,8 @@ def _retry_until_success(args: argparse.Namespace) -> int:
         _print_retrieval_result(config, artifact)
 
 
-def main(argv: Sequence[str] | None = None, *, forced_stage: str | None = None) -> int:
-    args = parse_args(argv, forced_stage=forced_stage)
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
         if args.stage == "metrics":
             return _run_metrics(args)
